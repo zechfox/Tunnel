@@ -1,0 +1,46 @@
+[submodule "deps/openssl"]
+	path = deps/openssl
+	url = https://github.com/openssl/openssl.git
+	branch = openssl-3.5.8
+	shallow = true
+[submodule "deps/posix-tls"]
+	path = deps/posix-tls
+	url = https://github.com/ItsLaurelNotYanny/posix-tls.git
+	branch = main
+[submodule "deps/bb10-skills"]
+	path = deps/bb10-skills
+	url = https://github.com/zsavajji/bb10-skills.git
+	branch = main
+[submodule "deps/bbndk-starter-kit"]
+	path = deps/bbndk-starter-kit
+	url = https://github.com/seeschwein/bbndk-starter-kit.git
+	branch = main
+[submodule "deps/BerryCore"]
+	path = deps/BerryCore
+	url = https://github.com/sw7ft/BerryCore.git
+	branch = main
+	shallow = true
+[submodule "deps/blackberry10-toolchain"]
+	path = deps/blackberry10-toolchain
+	url = https://github.com/XIAZY/blackberry10-toolchain.git
+	branch = main
+[submodule "refs/tailscale"]
+	path = refs/tailscale
+	url = https://github.com/tailscale/tailscale.git
+	branch = v1.102.5
+	shallow = true
+[submodule "refs/headscale"]
+	path = refs/headscale
+	url = https://github.com/juanfont/headscale.git
+	branch = v0.29.4
+	shallow = true
+[submodule "refs/amneziawg-go"]
+	path = refs/amneziawg-go
+	url = https://github.com/amnezia-vpn/amneziawg-go.git
+	branch = v3.1.20260828
+	shallow = true
+[submodule "refs/amneziawg-tools"]
+	path = refs/amneziawg-tools
+	url = https://github.com/amnezia-vpn/amneziawg-tools.git
+	branch = v3.1.20260812
+	shallow = true
