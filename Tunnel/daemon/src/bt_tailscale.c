@@ -10,6 +10,7 @@
 #include "bt_ts_relay.h"
 #include "bt_tunnel.h"
 #include "ts_disco.h"
+#include "ts_geneve.h"
 #include "ts_dns.h"
 #include "ts_json.h"
 #include "ts_netmap.h"
@@ -55,8 +56,80 @@
 #define EP_TYPE_STUN        2           /* tailcfg.EndpointSTUN */
 #define UDP_READ_BURST      64          /* datagrams read from the direct-path socket per wakeup */
 
+/* Peer relays (docs/TAILSCALE.md section 11a). */
+#define RELAY_SERVERS_MAX   8           /* relay server candidates kept from the netmap */
+#define PR_ALLOCS           8           /* allocation attempts per peer: one per candidate */
+#define PR_HS               4           /* relay endpoint handshakes in progress per peer */
+#define PR_ADDRS            8           /* server candidate addresses kept per endpoint */
+#define PR_PINGS            6           /* handshake pings remembered */
+#define RELAY_BIND_NS       (30ULL * SEC)
+#define RELAY_STEADY_NS     (300ULL * SEC)
+#define RELAY_ALLOC_TIMEOUT_NS (10ULL * SEC)
+#define RELAY_ALLOC_RETRY_NS (3ULL * SEC)
+#define RELAY_HS_MAX_NS     (30ULL * SEC)
+#define RELAY_DISCOVER_EVERY_NS (30ULL * SEC)
+#define RELAY_UPGRADE_NS    (60ULL * SEC)
+#define RELAY_EP_MAX        64          /* peer relay server sessions */
+#define RELAY_READ_BURST    64
+
 /* A pong's source for a ping that came over DERP: magicsock's DerpMagicIPAddr, the region as the port. */
 static const uint8_t derp_magic_ip[4] = { 127, 3, 3, 40 };
+
+typedef struct {
+    int      active;
+    int64_t  server_id;
+    wg_key   server_node;               /* node key: the DERP destination */
+    uint8_t  server_disco[TS_DISCO_KEY_LEN];
+    int      region;
+    uint32_t generation;
+    uint64_t sent_at;
+    uint64_t retry_at;
+} ts_alloc;
+
+typedef struct {
+    int      active;
+    uint8_t  server_disco[TS_DISCO_KEY_LEN];
+    uint32_t vni;
+    uint64_t lamport;
+    uint64_t bind_lifetime_ns, steady_lifetime_ns;
+    wg_endpoint addr[PR_ADDRS];
+    size_t   n_addr;
+    uint8_t  remote_disco[TS_DISCO_KEY_LEN];
+    int64_t  node;                      /* the peer's NodeID */
+    uint32_t generation;
+    int      state;                     /* 1: Bind sent, 2: Answer sent */
+    uint64_t started_at;
+    uint8_t  challenge[TS_DISCO_CHALLENGE_LEN];
+    int      challenge_have;
+    wg_endpoint challenged_from;
+    int      npings;
+    struct {
+        uint8_t     txid[TS_PATH_TXID_LEN];
+        uint64_t    sent;
+        int         active;
+    } ping[PR_PINGS];
+} ts_hs;
+
+typedef struct {
+    int      used;
+    uint8_t  client_disco[2][TS_DISCO_KEY_LEN];     /* sorted pair */
+    uint8_t  shared[2][WG_BOX_KEY_LEN];             /* relay disco private * client disco */
+    uint32_t vni;
+    uint64_t lamport;
+    uint64_t allocated_at;
+    uint32_t in_progress[2];
+    int      bound[2];
+    wg_endpoint bound_ep[2];
+    uint64_t last_seen[2];
+    uint64_t packets_rx[2], bytes_rx[2];
+} ts_relay_ep;
+
+typedef struct {
+    int64_t  id;
+    wg_key   node;
+    wg_key   disco;
+    int64_t  home_derp;
+} ts_rs_cand;
 
 typedef struct {
     wg_peer  p;                         /* first: the engine's send_peer hands this pointer back */
@@ -72,6 +145,13 @@ typedef struct {
     uint8_t  disco_shared[WG_BOX_KEY_LEN];
     uint8_t  disco_for[32];             /* the node's disco key the shared key is for; zero: none yet */
     wg_endpoint direct_logged;          /* the direct address last logged; family 0: the relays */
+
+    /* Peer relays: allocations on candidate servers and handshakes toward their endpoints. */
+    ts_alloc alloc[PR_ALLOCS];
+    ts_hs    hs[PR_HS];
+    uint64_t relay_disc_at;             /* last discovery attempt, monotonic */
+    char     relay_logged[80];          /* last peer-relay path logged */
+    uint32_t relay_logged_vni;
 
     uint8_t  stage[STAGE];
 } ts_peer;
@@ -162,9 +242,46 @@ struct bt_ts {
     uint64_t    txid_count;
     char        udp_problem[96];        /* the socket trouble logged last: logged once */
     char        udp6_problem[96];       /* ... the IPv6 socket's, apart: no IPv6 must not flood the log */
+
+    /* Peer relay client (candidate servers) and server (when configured). */
+    ts_rs_cand  rs_cand[RELAY_SERVERS_MAX];
+    size_t      n_rs_cand;
+    int         relay_enabled;          /* relay server listening and advertised */
+    int         relay_udp, relay_udp6;  /* -1: none / off */
+    uint16_t    relay_udp_port, relay_udp6_port;
+    wg_key      relay_disco_priv, relay_disco_pub;
+    uint8_t     relay_secret[WG_HASH_LEN];
+    uint64_t    relay_lamport;
+    uint32_t    relay_next_vni;
+    ts_relay_ep relay_eps[RELAY_EP_MAX];
 };
 
 static uint8_t scratch[REQ_MAX];
+
+/* Peer relay helpers (defined with the direct paths below). */
+static int  ep_same(const wg_endpoint* a, const wg_endpoint* b);
+static const ts_node* node_by_disco(const bt_ts* ts, const uint8_t* key);
+static int  udp_send(bt_ts* ts, const wg_endpoint* to, const uint8_t* msg, size_t len);
+static void relay_candidates_refresh(bt_ts* ts, uint64_t now);
+static int  relay_server_start(bt_ts* ts);
+static void relay_server_stop(bt_ts* ts);
+static int  relay_server_receive(bt_ts* ts, int fd);
+static uint64_t relay_server_tick(bt_ts* ts, uint64_t now);
+static void relay_server_alloc_request(bt_ts* ts, const ts_node* n, const uint8_t* derp_src, int region,
+                                       uint32_t generation, const uint8_t pair[2][TS_DISCO_KEY_LEN],
+                                       const uint8_t shared[WG_BOX_KEY_LEN], uint64_t now);
+static int  peer_relay_alloc_response(bt_ts* ts, const uint8_t* server_node, const ts_disco_alloc* a, uint64_t now);
+static int  peer_relay_cmm_via(bt_ts* ts, const ts_node* n, const ts_disco_relay_endpoint* se, uint64_t now);
+static int  relay_hs_on_challenge(bt_ts* ts, const uint8_t* frame, size_t len, const wg_endpoint* from,
+                                  uint32_t vni, const uint8_t sender_disco[TS_DISCO_KEY_LEN], uint64_t now);
+static int  peer_relay_hs_ping(bt_ts* ts, ts_peer* tp, const ts_node* n, const ts_disco_msg* m,
+                               const wg_endpoint* from, uint32_t vni, uint64_t now);
+static int  peer_relay_hs_pong(bt_ts* ts, ts_peer* tp, const ts_node* n, const ts_disco_msg* m,
+                               const wg_endpoint* from, uint32_t vni, uint64_t now);
+static uint64_t peer_relay_tick(bt_ts* ts, uint64_t now);
+static void peer_relay_discover(bt_ts* ts, ts_peer* tp, const ts_node* n, uint64_t now);
+static void peer_relay_send_ping(bt_ts* ts, ts_peer* tp, const ts_node* n, const wg_endpoint* to,
+                                 uint32_t vni, const uint8_t* txid, uint64_t now);
 
 /* --------------------------------------------------------------------- small helpers */
 
@@ -302,8 +419,9 @@ static size_t hostinfo(const bt_ts* ts, char* out, size_t cap)
     /* What microlink sends to the official server, which takes it: Linux as the OS family. */
     n = snprintf(out, cap,
                  "{\"OS\":\"linux\",\"OSVersion\":\"BlackBerry 10\",\"DeviceModel\":\"BlackBerry 10\","
-                 "\"Hostname\":\"%s\",\"GoArch\":\"arm\",\"App\":\"bbtunnel\"%s%s}",
-                 ts->prof.hostname[0] ? ts->prof.hostname : TS_HOSTNAME_DEFAULT, svc, net);
+                 "\"Hostname\":\"%s\",\"GoArch\":\"arm\",\"App\":\"bbtunnel\"%s%s%s}",
+                 ts->prof.hostname[0] ? ts->prof.hostname : TS_HOSTNAME_DEFAULT, svc,
+                 ts->relay_enabled ? ",\"PeerRelay\":true" : "", net);
     return n > 0 && (size_t)n < cap ? (size_t)n : 0;
 }
 
@@ -739,7 +857,7 @@ static int relay_for(bt_ts* ts, const ts_peer* tp, const ts_node* n, uint64_t no
 }
 
 static void disco_in(bt_ts* ts, const uint8_t* frame, size_t len, const wg_endpoint* udp_src, int region,
-                     const uint8_t* derp_src, uint64_t now);
+                     const uint8_t* derp_src, uint32_t vni, uint64_t now);
 
 static void on_relay_packet(void* ctx, int region, const uint8_t src[32], uint8_t* data, size_t len)
 {
@@ -751,7 +869,7 @@ static void on_relay_packet(void* ctx, int region, const uint8_t src[32], uint8_
     int had_handshake;
 
     if (ts_disco_is(data, len)) {
-        disco_in(ts, data, len, NULL, region, src, now);
+        disco_in(ts, data, len, NULL, region, src, 0, now);
         return;
     }
     tp = peer_find(ts, src);
@@ -1206,14 +1324,831 @@ static int udp_send(bt_ts* ts, const wg_endpoint* to, const uint8_t* msg, size_t
     }
 }
 
-/* A disco message to the node: over UDP to `to`, or over DERP when `to` is NULL. */
+/* --------------------------------------------------------------------- peer relays */
+
+static int key_pair_cmp(const uint8_t a[TS_DISCO_KEY_LEN], const uint8_t b[TS_DISCO_KEY_LEN])
+{
+    return memcmp(a, b, TS_DISCO_KEY_LEN);
+}
+
+static void key_pair_sort(uint8_t out[2][TS_DISCO_KEY_LEN], const uint8_t a[TS_DISCO_KEY_LEN],
+                          const uint8_t b[TS_DISCO_KEY_LEN])
+{
+    if (key_pair_cmp(a, b) <= 0) {
+        memcpy(out[0], a, TS_DISCO_KEY_LEN);
+        memcpy(out[1], b, TS_DISCO_KEY_LEN);
+    } else {
+        memcpy(out[0], b, TS_DISCO_KEY_LEN);
+        memcpy(out[1], a, TS_DISCO_KEY_LEN);
+    }
+}
+
+
+/* A disco frame sealed to `shared` and sent through DERP to node `dst_node` in `region`. */
+static int disco_send_derp_key(bt_ts* ts, const uint8_t dst_node[32], const uint8_t shared[WG_BOX_KEY_LEN],
+                               const ts_disco_msg* m, int region, uint64_t now)
+{
+    uint8_t frame[TS_DISCO_FRAME_MAX], nonce[WG_BOX_NONCE_LEN];
+    size_t len;
+
+    if (!region || !dst_node || !shared || !wg_random(nonce, sizeof(nonce))) return 0;
+    len = ts_disco_seal(frame, sizeof(frame), m, ts->disco_pub.b, shared, nonce);
+    if (!len) return 0;
+    return bt_relays_send(ts->relays, region, dst_node, frame, len, now);
+}
+
+/* A disco frame sealed to peer `shared`, wrapped in Geneve when vni != 0, sent over UDP to `to`. */
+static int disco_send_udp_vni(bt_ts* ts, const uint8_t shared[WG_BOX_KEY_LEN], const ts_disco_msg* m,
+                              const wg_endpoint* to, uint32_t vni, int control, uint64_t now)
+{
+    uint8_t frame[TS_DISCO_FRAME_MAX + TS_GENEVE_LEN], nonce[WG_BOX_NONCE_LEN];
+    size_t len, off;
+
+    (void)now;
+    if (!to || !wg_random(nonce, sizeof(nonce))) return 0;
+    off = vni ? TS_GENEVE_LEN : 0;
+    len = ts_disco_seal(frame + off, sizeof(frame) - off, m, ts->disco_pub.b, shared, nonce);
+    if (!len) return 0;
+    if (vni && !ts_geneve_put(frame, sizeof(frame), vni, TS_GENEVE_PROTO_DISCO, control)) return 0;
+    return udp_send(ts, to, frame, len + off) ? 1 : 0;
+}
+
+/* --- relay server role --------------------------------------------------------------- */
+
+static int relay_server_bind(bt_ts* ts)
+{
+    int fd;
+    uint16_t got = 0;
+
+    if (!ts->prof.relay_port) return 0;
+    fd = udp_bind(4, ts->prof.relay_port, &got);
+    if (fd < 0) {
+        BT_W("%s: peer relay server: UDP port %u: %s", ts->tag, (unsigned)ts->prof.relay_port, strerror(errno));
+        return 0;
+    }
+    ts->relay_udp = fd;
+    ts->relay_udp_port = got;
+    fd = udp_bind(6, got, &got);
+    if (fd >= 0) {
+        ts->relay_udp6 = fd;
+        ts->relay_udp6_port = got;
+    } else {
+        ts->relay_udp6 = -1;
+    }
+    return 1;
+}
+
+static int relay_server_start(bt_ts* ts)
+{
+    ts->relay_udp = ts->relay_udp6 = -1;
+    ts->relay_enabled = 0;
+    if (!ts->prof.relay_port) return 0;
+    if (!relay_server_bind(ts) ||
+        !wg_key_generate(&ts->relay_disco_priv, &ts->relay_disco_pub) ||
+        !wg_random(ts->relay_secret, sizeof(ts->relay_secret))) {
+        if (ts->relay_udp >= 0) close(ts->relay_udp);
+        if (ts->relay_udp6 >= 0) close(ts->relay_udp6);
+        ts->relay_udp = ts->relay_udp6 = -1;
+        return 0;
+    }
+    memset(ts->relay_eps, 0, sizeof(ts->relay_eps));
+    ts->relay_lamport = 0;
+    ts->relay_next_vni = 1;
+    ts->relay_enabled = 1;
+    BT_I("%s: peer relay server on UDP port %u%s", ts->tag, (unsigned)ts->relay_udp_port,
+         ts->relay_udp6 >= 0 ? " (IPv4 and IPv6)" : "");
+    return 1;
+}
+
+static void relay_server_stop(bt_ts* ts)
+{
+    if (ts->relay_udp >= 0) close(ts->relay_udp);
+    if (ts->relay_udp6 >= 0) close(ts->relay_udp6);
+    ts->relay_udp = ts->relay_udp6 = -1;
+    ts->relay_enabled = 0;
+    wg_wipe(&ts->relay_disco_priv, sizeof(ts->relay_disco_priv));
+    wg_wipe(&ts->relay_disco_pub, sizeof(ts->relay_disco_pub));
+    wg_wipe(ts->relay_secret, sizeof(ts->relay_secret));
+    wg_wipe(ts->relay_eps, sizeof(ts->relay_eps));
+}
+
+static size_t relay_server_addrports(bt_ts* ts, wg_endpoint* out, size_t cap)
+{
+    size_t n = 0, i, k;
+
+    for (i = 0; i < ts->n_local && n < cap; i++) {
+        wg_endpoint e = ts->local[i];
+        if (e.family == 4 && ts->relay_udp < 0) continue;
+        if (e.family == 6 && ts->relay_udp6 < 0) continue;
+        e.port = e.family == 4 ? ts->relay_udp_port : ts->relay_udp6_port;
+        if (!e.family || !e.port) continue;
+        for (k = 0; k < n && !ep_same(&out[k], &e); k++) {}
+        if (k == n) out[n++] = e;
+    }
+    if (!n) {
+        wg_endpoint lo4;
+        memset(&lo4, 0, sizeof(lo4));
+        lo4.family = 4;
+        lo4.addr[0] = 127;
+        lo4.addr[3] = 1;
+        lo4.port = ts->relay_udp_port;
+        if (ts->relay_udp >= 0 && n < cap) out[n++] = lo4;
+        if (ts->relay_udp6 >= 0 && n < cap) {
+            wg_endpoint lo6;
+            memset(&lo6, 0, sizeof(lo6));
+            lo6.family = 6;
+            lo6.addr[15] = 1;
+            lo6.port = ts->relay_udp6_port;
+            out[n++] = lo6;
+        }
+    }
+    {
+        const wg_endpoint* g[2];
+        g[0] = &ts->stun.global;
+        g[1] = &ts->stun6.global;
+        for (k = 0; k < 2 && n < cap; k++) {
+            wg_endpoint e = *g[k];
+            if (!e.family) continue;
+            if (e.family == 4 && ts->relay_udp < 0) continue;
+            if (e.family == 6 && ts->relay_udp6 < 0) continue;
+            e.port = e.family == 4 ? ts->relay_udp_port : ts->relay_udp6_port;
+            for (i = 0; i < n && !ep_same(&out[i], &e); i++) {}
+            if (i == n) out[n++] = e;
+        }
+    }
+    return n;
+}
+
+static ts_relay_ep* relay_ep_find_vni(bt_ts* ts, uint32_t vni)
+{
+    size_t i;
+    for (i = 0; i < RELAY_EP_MAX; i++)
+        if (ts->relay_eps[i].used && ts->relay_eps[i].vni == vni) return &ts->relay_eps[i];
+    return NULL;
+}
+
+static ts_relay_ep* relay_ep_get(bt_ts* ts, const uint8_t pair[2][TS_DISCO_KEY_LEN], uint64_t now)
+{
+    size_t i;
+    uint32_t tries;
+
+    if (memcmp(pair[0], ts->relay_disco_pub.b, TS_DISCO_KEY_LEN) == 0 ||
+        memcmp(pair[1], ts->relay_disco_pub.b, TS_DISCO_KEY_LEN) == 0)
+        return NULL;
+    for (i = 0; i < RELAY_EP_MAX; i++) {
+        ts_relay_ep* e = &ts->relay_eps[i];
+        if (!e->used) continue;
+        if (memcmp(e->client_disco[0], pair[0], TS_DISCO_KEY_LEN) == 0 &&
+            memcmp(e->client_disco[1], pair[1], TS_DISCO_KEY_LEN) == 0)
+            return e;
+    }
+    for (i = 0; i < RELAY_EP_MAX && ts->relay_eps[i].used; i++) {}
+    if (i == RELAY_EP_MAX) return NULL;
+    {
+        ts_relay_ep* e = &ts->relay_eps[i];
+        memset(e, 0, sizeof(*e));
+        e->used = 1;
+        memcpy(e->client_disco[0], pair[0], TS_DISCO_KEY_LEN);
+        memcpy(e->client_disco[1], pair[1], TS_DISCO_KEY_LEN);
+        if (!ts_disco_shared(e->shared[0], e->client_disco[0], &ts->relay_disco_priv) ||
+            !ts_disco_shared(e->shared[1], e->client_disco[1], &ts->relay_disco_priv)) {
+            memset(e, 0, sizeof(*e));
+            return NULL;
+        }
+        for (tries = 0; tries < 0xffffffu; tries++) {
+            uint32_t v = ts->relay_next_vni;
+            ts->relay_next_vni = v >= 0xffffffu ? 1 : v + 1;
+            if (!relay_ep_find_vni(ts, v)) {
+                e->vni = v;
+                break;
+            }
+        }
+        if (!e->vni) {
+            memset(e, 0, sizeof(*e));
+            return NULL;
+        }
+        e->lamport = ++ts->relay_lamport;
+        e->allocated_at = now;
+    }
+    return &ts->relay_eps[i];
+}
+
+static void relay_mac_bind(uint8_t out[WG_HASH_LEN], const uint8_t secret[WG_HASH_LEN], const wg_endpoint* from,
+                           const ts_disco_bind* b)
+{
+    uint8_t in[4 + 4 + TS_DISCO_KEY_LEN + 18];
+    size_t n = 0, alen = from->family == 4 ? 4 : 16;
+
+    in[n++] = (uint8_t)(b->vni >> 24);
+    in[n++] = (uint8_t)(b->vni >> 16);
+    in[n++] = (uint8_t)(b->vni >> 8);
+    in[n++] = (uint8_t)b->vni;
+    in[n++] = (uint8_t)(b->generation >> 24);
+    in[n++] = (uint8_t)(b->generation >> 16);
+    in[n++] = (uint8_t)(b->generation >> 8);
+    in[n++] = (uint8_t)b->generation;
+    memcpy(in + n, b->remote_key, TS_DISCO_KEY_LEN);
+    n += TS_DISCO_KEY_LEN;
+    memcpy(in + n, from->addr, alen);
+    n += alen;
+    /* netip.AddrPort.AppendBinary: the address in clear, then the port little-endian */
+    in[n++] = (uint8_t)from->port;
+    in[n++] = (uint8_t)(from->port >> 8);
+    wg_mac32(out, secret, WG_HASH_LEN, in, n);
+}
+
+static int relay_server_send(bt_ts* ts, const wg_endpoint* to, const uint8_t* msg, size_t len)
+{
+    struct sockaddr_storage ss;
+    socklen_t sl;
+    int fd;
+
+    if (!to || !to->family) return 0;
+    fd = to->family == 6 ? ts->relay_udp6 : ts->relay_udp;
+    if (fd < 0) return 0;
+    memset(&ss, 0, sizeof(ss));
+    if (to->family == 6) {
+        struct sockaddr_in6* s6 = (struct sockaddr_in6*)&ss;
+        s6->sin6_family = AF_INET6;
+        s6->sin6_port = htons(to->port);
+        memcpy(&s6->sin6_addr, to->addr, 16);
+        sl = (socklen_t)sizeof(*s6);
+    } else {
+        struct sockaddr_in* s4 = (struct sockaddr_in*)&ss;
+        s4->sin_family = AF_INET;
+        s4->sin_port = htons(to->port);
+        memcpy(&s4->sin_addr, to->addr, 4);
+        sl = (socklen_t)sizeof(*s4);
+    }
+    return sendto(fd, msg, len, 0, (struct sockaddr*)&ss, sl) == (ssize_t)len;
+}
+
+static int relay_server_receive(bt_ts* ts, int fd)
+{
+    static uint8_t buf[65536];
+    uint64_t now = bt_now_ns();
+    int burst;
+
+    for (burst = 0; burst < RELAY_READ_BURST; burst++) {
+        struct sockaddr_storage ss;
+        socklen_t sl = (socklen_t)sizeof(ss);
+        ssize_t r;
+        wg_endpoint src;
+        uint32_t vni = 0;
+        uint16_t proto = 0;
+        int control = 0;
+        ts_relay_ep* e;
+
+        r = recvfrom(fd, buf, sizeof(buf), 0, (struct sockaddr*)&ss, &sl);
+        if (r <= 0) break;
+        memset(&src, 0, sizeof(src));
+        if (ss.ss_family == AF_INET) {
+            const struct sockaddr_in* s4 = (const struct sockaddr_in*)&ss;
+            src.family = 4;
+            memcpy(src.addr, &s4->sin_addr, 4);
+            src.port = ntohs(s4->sin_port);
+        } else if (ss.ss_family == AF_INET6) {
+            const struct sockaddr_in6* s6 = (const struct sockaddr_in6*)&ss;
+            src.family = 6;
+            memcpy(src.addr, &s6->sin6_addr, 16);
+            src.port = ntohs(s6->sin6_port);
+        } else {
+            continue;
+        }
+        if (!ts_geneve_get(buf, (size_t)r, &vni, &proto, &control)) continue;
+        e = relay_ep_find_vni(ts, vni);
+        if (!e) continue;
+        if (control) {
+            uint8_t* payload;
+            size_t plen;
+            const uint8_t* sender;
+            int idx = -1;
+            ts_disco_msg m;
+
+            if (proto != TS_GENEVE_PROTO_DISCO || (size_t)r <= TS_GENEVE_LEN) continue;
+            payload = buf + TS_GENEVE_LEN;
+            plen = (size_t)r - TS_GENEVE_LEN;
+            if (!ts_disco_is(payload, plen)) continue;
+            sender = ts_disco_sender(payload);
+            if (memcmp(sender, e->client_disco[0], TS_DISCO_KEY_LEN) == 0) idx = 0;
+            else if (memcmp(sender, e->client_disco[1], TS_DISCO_KEY_LEN) == 0) idx = 1;
+            if (idx < 0) continue;
+            if (!ts_disco_open(payload, plen, e->shared[idx], &m)) continue;
+            if (m.type == TS_DISCO_BIND_UDP_RELAY_ENDPOINT) {
+                ts_disco_msg reply;
+                uint8_t frame[TS_DISCO_FRAME_MAX + TS_GENEVE_LEN], nonce[WG_BOX_NONCE_LEN];
+                size_t len;
+                int other = 1 - idx;
+
+                if (m.bind.vni != vni || m.bind.generation == 0 ||
+                    memcmp(m.bind.remote_key, e->client_disco[other], TS_DISCO_KEY_LEN) != 0)
+                    continue;
+                e->in_progress[idx] = m.bind.generation;
+                memset(&reply, 0, sizeof(reply));
+                reply.type = TS_DISCO_BIND_UDP_RELAY_ENDPOINT_CHALLENGE;
+                reply.bind.vni = vni;
+                reply.bind.generation = m.bind.generation;
+                memcpy(reply.bind.remote_key, e->client_disco[other], TS_DISCO_KEY_LEN);
+                relay_mac_bind(reply.bind.challenge, ts->relay_secret, &src, &reply.bind);
+                if (!wg_random(nonce, sizeof(nonce))) continue;
+                len = ts_disco_seal(frame + TS_GENEVE_LEN, sizeof(frame) - TS_GENEVE_LEN, &reply,
+                                    ts->relay_disco_pub.b, e->shared[idx], nonce);
+                if (!len || !ts_geneve_put(frame, sizeof(frame), vni, TS_GENEVE_PROTO_DISCO, 1)) continue;
+                relay_server_send(ts, &src, frame, len + TS_GENEVE_LEN);
+            } else if (m.type == TS_DISCO_BIND_UDP_RELAY_ENDPOINT_ANSWER) {
+                uint8_t mac[WG_HASH_LEN];
+                int other = 1 - idx;
+
+                if (m.bind.vni != vni || m.bind.generation == 0 ||
+                    m.bind.generation != e->in_progress[idx] ||
+                    memcmp(m.bind.remote_key, e->client_disco[other], TS_DISCO_KEY_LEN) != 0)
+                    continue;
+                relay_mac_bind(mac, ts->relay_secret, &src, &m.bind);
+                if (!wg_ct_equal(mac, m.bind.challenge, WG_HASH_LEN)) continue;
+                e->bound[idx] = 1;
+                e->bound_ep[idx] = src;
+                e->last_seen[idx] = now ? now : 1;
+                e->in_progress[idx] = 0;
+            }
+        } else {
+            int idx = -1, other;
+            if (e->bound[0] && ep_same(&src, &e->bound_ep[0])) idx = 0;
+            else if (e->bound[1] && ep_same(&src, &e->bound_ep[1])) idx = 1;
+            if (idx < 0) continue;
+            other = 1 - idx;
+            if (!e->bound[other]) continue;
+            e->last_seen[idx] = now ? now : 1;
+            e->packets_rx[idx]++;
+            e->bytes_rx[idx] += (uint64_t)r;
+            relay_server_send(ts, &e->bound_ep[other], buf, (size_t)r);
+        }
+    }
+    return 1;
+}
+
+static void relay_server_alloc_request(bt_ts* ts, const ts_node* n, const uint8_t* derp_src, int region,
+                                       uint32_t generation, const uint8_t pair_in[2][TS_DISCO_KEY_LEN],
+                                       const uint8_t shared[WG_BOX_KEY_LEN], uint64_t now)
+{
+    uint8_t pair[2][TS_DISCO_KEY_LEN];
+    ts_relay_ep* e;
+    ts_disco_msg rsp;
+    wg_endpoint addrs[PR_ADDRS];
+    size_t n_addrs, i;
+    int target;
+
+    (void)derp_src;
+    if (!ts->relay_enabled || ts_netmap_self_relay_server_disabled(&ts->nm)) return;
+    if (!n || !ts_netmap_node_has_relay(&ts->nm, n)) return;
+    if (memcmp(n->disco.b, pair_in[0], TS_DISCO_KEY_LEN) != 0 &&
+        memcmp(n->disco.b, pair_in[1], TS_DISCO_KEY_LEN) != 0)
+        return;
+    key_pair_sort(pair, pair_in[0], pair_in[1]);
+    n_addrs = relay_server_addrports(ts, addrs, PR_ADDRS);
+    if (!n_addrs) return;
+    e = relay_ep_get(ts, pair, now);
+    if (!e) return;
+    memset(&rsp, 0, sizeof(rsp));
+    rsp.type = TS_DISCO_ALLOCATE_UDP_RELAY_ENDPOINT_RESPONSE;
+    rsp.alloc.generation = generation;
+    memcpy(rsp.alloc.endpoint.server_disco, ts->relay_disco_pub.b, TS_DISCO_KEY_LEN);
+    memcpy(rsp.alloc.endpoint.client_disco[0], pair[0], TS_DISCO_KEY_LEN);
+    memcpy(rsp.alloc.endpoint.client_disco[1], pair[1], TS_DISCO_KEY_LEN);
+    rsp.alloc.endpoint.lamport_id = e->lamport;
+    rsp.alloc.endpoint.vni = e->vni;
+    rsp.alloc.endpoint.bind_lifetime_ns = RELAY_BIND_NS;
+    rsp.alloc.endpoint.steady_state_lifetime_ns = RELAY_STEADY_NS;
+    for (i = 0; i < n_addrs; i++) rsp.alloc.endpoint.addr[i] = addrs[i];
+    rsp.alloc.endpoint.n_addr = n_addrs;
+    target = n->home_derp > 0 ? (int)n->home_derp : region;
+    if (disco_send_derp_key(ts, n->key.b, shared, &rsp, target, now))
+        BT_D("%s: peer relay server: allocated VNI %u for node %lld", ts->tag, (unsigned)e->vni,
+             (long long)n->id);
+}
+
+static uint64_t relay_server_tick(bt_ts* ts, uint64_t now)
+{
+    uint64_t next = BT_NEVER;
+    size_t i;
+
+    if (!ts->relay_enabled) return BT_NEVER;
+    for (i = 0; i < RELAY_EP_MAX; i++) {
+        ts_relay_ep* e = &ts->relay_eps[i];
+        uint64_t t;
+        if (!e->used) continue;
+        if (e->bound[0] && e->bound[1]) {
+            uint64_t a = e->last_seen[0] > e->last_seen[1] ? e->last_seen[0] : e->last_seen[1];
+            t = a + RELAY_STEADY_NS;
+        } else {
+            t = e->allocated_at + RELAY_BIND_NS;
+        }
+        if (now >= t) {
+            memset(e, 0, sizeof(*e));
+            continue;
+        }
+        if (t < next) next = t;
+    }
+    return next;
+}
+
+/* --- relay client role --------------------------------------------------------------- */
+
+static void peer_relay_hs_clear(ts_hs* h)
+{
+    memset(h, 0, sizeof(*h));
+}
+
+
+static void peer_relay_hs_start(bt_ts* ts, ts_peer* tp, const ts_node* n, const ts_disco_relay_endpoint* se,
+                                uint64_t now)
+{
+    uint8_t sd[TS_DISCO_KEY_LEN], shared[WG_BOX_KEY_LEN];
+    ts_disco_msg m;
+    ts_hs* h = NULL;
+    int i;
+    size_t k;
+
+    if (!se || !se->n_addr || !se->vni || (se->vni & 0xff000000u) || !ts_node_relay_capable(n)) return;
+    memcpy(sd, se->server_disco, TS_DISCO_KEY_LEN);
+    {
+        static const uint8_t zero[TS_DISCO_KEY_LEN];
+        if (memcmp(sd, zero, TS_DISCO_KEY_LEN) == 0) return;
+    }
+    for (i = 0; i < PR_HS; i++) {
+        ts_hs* hh = &tp->hs[i];
+        if (!hh->active) continue;
+        if (memcmp(hh->server_disco, sd, TS_DISCO_KEY_LEN) == 0) {
+            if (hh->lamport >= se->lamport_id) return;
+            h = hh;
+            if (h->vni != se->vni && h->lamport < se->lamport_id) peer_relay_hs_clear(h);
+            break;
+        }
+    }
+    if (!h) {
+        for (i = 0; i < PR_HS; i++)
+            if (!tp->hs[i].active) {
+                h = &tp->hs[i];
+                break;
+            }
+    }
+    if (!h) {
+        h = &tp->hs[0];
+        for (i = 1; i < PR_HS; i++)
+            if (tp->hs[i].started_at < h->started_at) h = &tp->hs[i];
+    }
+    peer_relay_hs_clear(h);
+    h->active = 1;
+    h->node = n->id;
+    memcpy(h->server_disco, sd, TS_DISCO_KEY_LEN);
+    h->vni = se->vni;
+    h->lamport = se->lamport_id;
+    h->bind_lifetime_ns = se->bind_lifetime_ns ? se->bind_lifetime_ns : RELAY_BIND_NS;
+    h->steady_lifetime_ns = se->steady_state_lifetime_ns ? se->steady_state_lifetime_ns : RELAY_STEADY_NS;
+    h->n_addr = se->n_addr > PR_ADDRS ? PR_ADDRS : se->n_addr;
+    for (k = 0; k < h->n_addr; k++) h->addr[k] = se->addr[k];
+    memcpy(h->remote_disco, n->disco.b, TS_DISCO_KEY_LEN);
+    do {
+        if (!wg_random(&h->generation, sizeof(h->generation))) {
+            h->generation = 1;
+        }
+    } while (h->generation == 0);
+    h->state = 1;
+    h->started_at = now;
+    if (!ts_disco_shared(shared, sd, &ts->disco_priv)) {
+        peer_relay_hs_clear(h);
+        return;
+    }
+    memset(&m, 0, sizeof(m));
+    m.type = TS_DISCO_BIND_UDP_RELAY_ENDPOINT;
+    m.bind.vni = h->vni;
+    m.bind.generation = h->generation;
+    memcpy(m.bind.remote_key, h->remote_disco, TS_DISCO_KEY_LEN);
+    for (k = 0; k < h->n_addr; k++)
+        disco_send_udp_vni(ts, shared, &m, &h->addr[k], h->vni, 1, now);
+    BT_D("%s: peer relay handshake VNI %u (%u address(es)), node %lld", ts->tag, (unsigned)h->vni,
+         (unsigned)h->n_addr, (long long)n->id);
+}
+
+static int peer_relay_cmm_via(bt_ts* ts, const ts_node* n, const ts_disco_relay_endpoint* se, uint64_t now)
+{
+    ts_peer* tp;
+
+    if (!n || !se || ts_netmap_self_relay_client_disabled(&ts->nm) || !ts_node_relay_capable(n)) return 0;
+    if (memcmp(se->client_disco[0], ts->disco_pub.b, TS_DISCO_KEY_LEN) != 0 &&
+        memcmp(se->client_disco[1], ts->disco_pub.b, TS_DISCO_KEY_LEN) != 0)
+        return 0;
+    if (memcmp(se->client_disco[0], n->disco.b, TS_DISCO_KEY_LEN) != 0 &&
+        memcmp(se->client_disco[1], n->disco.b, TS_DISCO_KEY_LEN) != 0)
+        return 0;
+    tp = peer_get(ts, n, now);
+    if (!tp || !peer_disco(ts, tp, n)) return 0;
+    peer_relay_hs_start(ts, tp, n, se, now);
+    return 1;
+}
+
+static int peer_relay_alloc_response(bt_ts* ts, const uint8_t* server_node, const ts_disco_alloc* a, uint64_t now)
+{
+    const ts_disco_relay_endpoint* se = &a->endpoint;
+    const ts_node* remote = NULL;
+    const ts_node* server;
+    ts_peer* tp;
+    int i;
+
+    server = ts_netmap_find_key(&ts->nm, server_node);
+    if (!server) return 0;
+    if (memcmp(se->client_disco[0], ts->disco_pub.b, TS_DISCO_KEY_LEN) == 0)
+        remote = node_by_disco(ts, se->client_disco[1]);
+    else if (memcmp(se->client_disco[1], ts->disco_pub.b, TS_DISCO_KEY_LEN) == 0)
+        remote = node_by_disco(ts, se->client_disco[0]);
+    if (!remote) return 0;
+    tp = peer_get(ts, remote, now);
+    if (!tp || !peer_disco(ts, tp, remote)) return 0;
+    for (i = 0; i < PR_ALLOCS; i++) {
+        ts_alloc* w = &tp->alloc[i];
+        if (!w->active) continue;
+        if (memcmp(w->server_node.b, server_node, WG_KEY_LEN) != 0) continue;
+        if (w->generation != a->generation) continue;
+        w->active = 0;
+        peer_relay_hs_start(ts, tp, remote, se, now);
+        {
+            ts_disco_msg c;
+            int region = remote->home_derp > 0 ? (int)remote->home_derp : relay_for(ts, tp, remote, now);
+            memset(&c, 0, sizeof(c));
+            c.type = TS_DISCO_CALL_ME_MAYBE_VIA;
+            c.relay = *se;
+            disco_send_derp_key(ts, remote->key.b, tp->disco_shared, &c, region, now);
+        }
+        BT_D("%s: peer relay endpoint from node %lld: VNI %u, %u address(es)", ts->tag, (long long)server->id,
+             (unsigned)se->vni, (unsigned)se->n_addr);
+        return 1;
+    }
+    return 0;
+}
+
+static void peer_relay_send_alloc(bt_ts* ts, ts_peer* tp, const ts_node* n, ts_alloc* w, uint64_t now)
+{
+    uint8_t shared[WG_BOX_KEY_LEN], pair[2][TS_DISCO_KEY_LEN];
+    ts_disco_msg m;
+
+    if (!ts_disco_shared(shared, w->server_disco, &ts->disco_priv)) {
+        w->active = 0;
+        return;
+    }
+    key_pair_sort(pair, ts->disco_pub.b, n->disco.b);
+    memset(&m, 0, sizeof(m));
+    m.type = TS_DISCO_ALLOCATE_UDP_RELAY_ENDPOINT_REQUEST;
+    memcpy(m.alloc.client_disco[0], pair[0], TS_DISCO_KEY_LEN);
+    memcpy(m.alloc.client_disco[1], pair[1], TS_DISCO_KEY_LEN);
+    m.alloc.generation = w->generation;
+    if (!disco_send_derp_key(ts, w->server_node.b, shared, &m, w->region, now)) {
+        /* the DERP connection may still be opening: queue in bt_relays_send would have said */
+    }
+    w->retry_at = now + RELAY_ALLOC_RETRY_NS;
+    (void)tp;
+}
+
+static void peer_relay_discover(bt_ts* ts, ts_peer* tp, const ts_node* n, uint64_t now)
+{
+    wg_endpoint to;
+    uint32_t vni;
+    int trusted, has_work = 0, i;
+    size_t k;
+
+    if (ts_netmap_self_relay_client_disabled(&ts->nm) || !ts_node_relay_capable(n)) return;
+    if (ts->udp < 0 && ts->udp6 < 0) return;
+    {
+        static const uint8_t zero[TS_DISCO_KEY_LEN];
+        if (memcmp(n->disco.b, zero, TS_DISCO_KEY_LEN) == 0) return;
+    }
+    if (ts->n_rs_cand == 0) return;
+    trusted = ts_path_best(&tp->path, now, &to, &vni);
+    if (trusted && vni == 0) return;
+    for (i = 0; i < PR_ALLOCS; i++)
+        if (tp->alloc[i].active) has_work = 1;
+    for (i = 0; i < PR_HS; i++)
+        if (tp->hs[i].active) has_work = 1;
+    if (has_work) return;
+    if (tp->relay_disc_at) {
+        uint64_t gap = trusted ? RELAY_UPGRADE_NS : RELAY_DISCOVER_EVERY_NS;
+        if (now - tp->relay_disc_at < gap) return;
+    }
+    tp->relay_disc_at = now ? now : 1;
+    for (i = 0; i < PR_ALLOCS; i++) memset(&tp->alloc[i], 0, sizeof(tp->alloc[i]));
+    for (k = 0; k < ts->n_rs_cand && k < PR_ALLOCS; k++) {
+        ts_alloc* w = &tp->alloc[k];
+        const ts_rs_cand* c = &ts->rs_cand[k];
+        if (!c->home_derp) continue;
+        w->active = 1;
+        w->server_id = c->id;
+        w->server_node = c->node;
+        memcpy(w->server_disco, c->disco.b, TS_DISCO_KEY_LEN);
+        w->region = (int)c->home_derp;
+        do {
+            if (!wg_random(&w->generation, sizeof(w->generation))) w->generation = 1;
+        } while (!w->generation);
+        w->sent_at = now ? now : 1;
+        w->retry_at = w->sent_at + RELAY_ALLOC_RETRY_NS;
+        peer_relay_send_alloc(ts, tp, n, w, now);
+    }
+    BT_D("%s: asking %u peer relay server(s) for %s", ts->tag, (unsigned)ts->n_rs_cand, tp->name);
+}
+
+static void peer_relay_send_ping(bt_ts* ts, ts_peer* tp, const ts_node* n, const wg_endpoint* to,
+                                 uint32_t vni, const uint8_t* txid, uint64_t now)
+{
+    ts_disco_msg m;
+    int i, slot = -1;
+
+    memset(&m, 0, sizeof(m));
+    m.type = TS_DISCO_PING;
+    m.has_node_key = 1;
+    memcpy(m.node_key, ts->node_pub.b, TS_DISCO_KEY_LEN);
+    memcpy(m.txid, txid, TS_PATH_TXID_LEN);
+    disco_send_udp_vni(ts, tp->disco_shared, &m, to, vni, 0, now);
+    for (i = 0; i < PR_HS; i++) {
+        if (tp->hs[i].active && tp->hs[i].node == n->id && tp->hs[i].vni == vni) {
+            int j;
+            for (j = 0; j < PR_PINGS; j++)
+                if (!tp->hs[i].ping[j].active) {
+                    slot = j;
+                    break;
+                }
+            if (slot < 0) {
+                slot = 0;
+                for (j = 1; j < PR_PINGS; j++)
+                    if (tp->hs[i].ping[j].sent < tp->hs[i].ping[slot].sent) slot = j;
+            }
+            memcpy(tp->hs[i].ping[slot].txid, txid, TS_PATH_TXID_LEN);
+            tp->hs[i].ping[slot].sent = now ? now : 1;
+            tp->hs[i].ping[slot].active = 1;
+            tp->hs[i].npings++;
+            break;
+        }
+    }
+}
+
+static int relay_hs_on_challenge(bt_ts* ts, const uint8_t* frame, size_t len, const wg_endpoint* from,
+                                 uint32_t vni, const uint8_t sender_disco[TS_DISCO_KEY_LEN], uint64_t now)
+{
+    uint8_t shared[WG_BOX_KEY_LEN];
+    ts_disco_msg m;
+    int i;
+    ts_peer* tp = NULL;
+
+    for (i = 0; i < PEERS_MAX && !tp; i++) {
+        int j;
+        if (!ts->peers[i]) continue;
+        for (j = 0; j < PR_HS; j++) {
+            ts_hs* h = &ts->peers[i]->hs[j];
+            if (h->active && h->vni == vni &&
+                memcmp(h->server_disco, sender_disco, TS_DISCO_KEY_LEN) == 0) {
+                tp = ts->peers[i];
+                break;
+            }
+        }
+    }
+    if (!tp) return 0;
+    if (!ts_disco_shared(shared, sender_disco, &ts->disco_priv)) return 0;
+    if (!ts_disco_open(frame, len, shared, &m)) return 0;
+    if (m.type != TS_DISCO_BIND_UDP_RELAY_ENDPOINT_CHALLENGE) return 0;
+    for (i = 0; i < PR_HS; i++) {
+        ts_hs* h = &tp->hs[i];
+        const ts_node* n;
+        uint8_t frm[TS_DISCO_FRAME_MAX + TS_GENEVE_LEN], nonce[WG_BOX_NONCE_LEN];
+        size_t flen;
+        ts_disco_msg ans;
+
+        if (!h->active || h->vni != vni || memcmp(h->server_disco, sender_disco, TS_DISCO_KEY_LEN) != 0)
+            continue;
+        if (m.bind.vni != h->vni || memcmp(m.bind.remote_key, h->remote_disco, TS_DISCO_KEY_LEN) != 0)
+            return 1;
+        if (h->state >= 2) return 1;
+        memcpy(h->challenge, m.bind.challenge, TS_DISCO_CHALLENGE_LEN);
+        h->challenge_have = 1;
+        h->challenged_from = *from;
+        h->state = 2;
+        memset(&ans, 0, sizeof(ans));
+        ans.type = TS_DISCO_BIND_UDP_RELAY_ENDPOINT_ANSWER;
+        ans.bind.vni = h->vni;
+        ans.bind.generation = m.bind.generation;
+        memcpy(ans.bind.remote_key, h->remote_disco, TS_DISCO_KEY_LEN);
+        memcpy(ans.bind.challenge, h->challenge, TS_DISCO_CHALLENGE_LEN);
+        if (!wg_random(nonce, sizeof(nonce))) return 1;
+        flen = ts_disco_seal(frm + TS_GENEVE_LEN, sizeof(frm) - TS_GENEVE_LEN, &ans, ts->disco_pub.b,
+                             shared, nonce);
+        if (flen && ts_geneve_put(frm, sizeof(frm), h->vni, TS_GENEVE_PROTO_DISCO, 1))
+            udp_send(ts, from, frm, flen + TS_GENEVE_LEN);
+        n = ts_netmap_find_id(&ts->nm, h->node);
+        if (n && peer_disco(ts, tp, n)) {
+            uint8_t txid[TS_PATH_TXID_LEN];
+            if (wg_random(txid, sizeof(txid)))
+                peer_relay_send_ping(ts, tp, n, from, h->vni, txid, now);
+        }
+        BT_D("%s: peer relay %s: challenge received, answer and ping sent", ts->tag, tp->name);
+        return 1;
+    }
+    return 0;
+}
+
+static int peer_relay_hs_ping(bt_ts* ts, ts_peer* tp, const ts_node* n, const ts_disco_msg* m,
+                              const wg_endpoint* from, uint32_t vni, uint64_t now)
+{
+    int i;
+    (void)m;
+    for (i = 0; i < PR_HS; i++) {
+        ts_hs* h = &tp->hs[i];
+        if (!h->active || h->node != n->id || h->vni != vni || h->state < 2) continue;
+        if (h->npings < 10) {
+            uint8_t txid[TS_PATH_TXID_LEN];
+            if (wg_random(txid, sizeof(txid)))
+                peer_relay_send_ping(ts, tp, n, from, vni, txid, now);
+        }
+        return 1;
+    }
+    return 0;
+}
+
+static int peer_relay_hs_pong(bt_ts* ts, ts_peer* tp, const ts_node* n, const ts_disco_msg* m,
+                              const wg_endpoint* from, uint32_t vni, uint64_t now)
+{
+    int i, j;
+
+    for (i = 0; i < PR_HS; i++) {
+        ts_hs* h = &tp->hs[i];
+        if (!h->active || h->node != n->id || h->vni != vni || h->state < 2) continue;
+        for (j = 0; j < PR_PINGS; j++) {
+            uint64_t latency;
+            if (!h->ping[j].active || memcmp(h->ping[j].txid, m->txid, TS_PATH_TXID_LEN) != 0) continue;
+            latency = now > h->ping[j].sent ? now - h->ping[j].sent : 0;
+            h->ping[j].active = 0;
+            ts_path_relay_ready(&tp->path, from, vni, h->server_disco, latency, now);
+            peer_relay_hs_clear(h);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint64_t peer_relay_tick(bt_ts* ts, uint64_t now)
+{
+    uint64_t next = BT_NEVER;
+    int i, j;
+
+    for (i = 0; i < PEERS_MAX; i++) {
+        ts_peer* tp = ts->peers[i];
+        const ts_node* n;
+        if (!tp) continue;
+        n = ts_netmap_find_key(&ts->nm, tp->p.noise.public_key.b);
+        for (j = 0; j < PR_ALLOCS; j++) {
+            ts_alloc* w = &tp->alloc[j];
+            uint64_t t;
+            if (!w->active) continue;
+            if (now - w->sent_at >= RELAY_ALLOC_TIMEOUT_NS) {
+                w->active = 0;
+                continue;
+            }
+            if (now >= w->retry_at) {
+                if (n) peer_relay_send_alloc(ts, tp, n, w, now);
+                else w->active = 0;
+            }
+            t = w->retry_at < w->sent_at + RELAY_ALLOC_TIMEOUT_NS ? w->retry_at : w->sent_at + RELAY_ALLOC_TIMEOUT_NS;
+            if (w->active && t < next) next = t;
+        }
+        for (j = 0; j < PR_HS; j++) {
+            ts_hs* h = &tp->hs[j];
+            uint64_t limit, t;
+            int k;
+            if (!h->active) continue;
+            limit = h->bind_lifetime_ns < RELAY_HS_MAX_NS ? h->bind_lifetime_ns : RELAY_HS_MAX_NS;
+            if (limit < 1000000000ULL) limit = 1000000000ULL;
+            t = h->started_at + limit;
+            if (now >= t) {
+                peer_relay_hs_clear(h);
+                continue;
+            }
+            if (t < next) next = t;
+            for (k = 0; k < PR_PINGS; k++) {
+                if (!h->ping[k].active) continue;
+                if (now - h->ping[k].sent >= TS_PATH_PING_TIMEOUT) h->ping[k].active = 0;
+            }
+        }
+    }
+    return next;
+}
+
+/* A disco message to the node: over UDP to `to` (Geneve-wrapped when vni != 0), or over DERP when
+ * `to` is NULL. */
 static void disco_send(bt_ts* ts, ts_peer* tp, const ts_node* n, const ts_disco_msg* m, const wg_endpoint* to,
-                       uint64_t now)
+                       uint32_t vni, uint64_t now)
 {
     uint8_t frame[TS_DISCO_FRAME_MAX], nonce[WG_BOX_NONCE_LEN];
     size_t len;
     int region;
 
+    if (to && vni) {
+        disco_send_udp_vni(ts, tp->disco_shared, m, to, vni, 0, now);
+        return;
+    }
     if (!wg_random(nonce, sizeof(nonce))) return;
     len = ts_disco_seal(frame, sizeof(frame), m, ts->disco_pub.b, tp->disco_shared, nonce);
     if (!len) return;
@@ -1226,7 +2161,7 @@ static void disco_send(bt_ts* ts, ts_peer* tp, const ts_node* n, const ts_disco_
 }
 
 /* The pings ts_path asked for, and the CallMeMaybe after a round - over DERP, with our endpoints. */
-static void pings_out(bt_ts* ts, ts_peer* tp, const ts_node* n, const wg_endpoint* to,
+static void pings_out(bt_ts* ts, ts_peer* tp, const ts_node* n, const wg_endpoint* to, const uint32_t* vni,
                       const uint8_t (*txid)[TS_PATH_TXID_LEN], size_t k, uint64_t now)
 {
     ts_disco_msg m;
@@ -1238,7 +2173,7 @@ static void pings_out(bt_ts* ts, ts_peer* tp, const ts_node* n, const wg_endpoin
     memcpy(m.node_key, ts->node_pub.b, 32);
     for (i = 0; i < k; i++) {
         memcpy(m.txid, txid[i], TS_PATH_TXID_LEN);
-        disco_send(ts, tp, n, &m, &to[i], now);
+        disco_send(ts, tp, n, &m, &to[i], vni ? vni[i] : 0, now);
     }
     if (k && bt_log_get_level() >= BT_LOG_DEBUG) {
         char line[160], e[64];
@@ -1246,7 +2181,8 @@ static void pings_out(bt_ts* ts, ts_peer* tp, const ts_node* n, const wg_endpoin
         line[0] = '\0';
         for (i = 0; i < k && len < sizeof(line); i++) {
             ep_text(e, sizeof(e), &to[i]);
-            len += (size_t)snprintf(line + len, sizeof(line) - len, "%s%s", i ? " " : "", e);
+            len += (size_t)snprintf(line + len, sizeof(line) - len, "%s%s%s", i ? " " : "", e,
+                                    vni && vni[i] ? ":vni" : "");
         }
         BT_D("%s: pinging %s at %s", ts->tag, tp->name, line);
     }
@@ -1255,7 +2191,7 @@ static void pings_out(bt_ts* ts, ts_peer* tp, const ts_node* n, const wg_endpoin
         m.type = TS_DISCO_CALL_ME_MAYBE;
         m.n_eps = ts->n_eps;
         memcpy(m.eps, ts->eps, ts->n_eps * sizeof(ts->eps[0]));
-        disco_send(ts, tp, n, &m, NULL, now);
+        disco_send(ts, tp, n, &m, NULL, 0, now);
         BT_D("%s: asked %s to call us (%u endpoint(s), over DERP)", ts->tag, tp->name, (unsigned)ts->n_eps);
     }
 }
@@ -1264,34 +2200,63 @@ static void pings_out(bt_ts* ts, ts_peer* tp, const ts_node* n, const wg_endpoin
 static void path_log(bt_ts* ts, ts_peer* tp, uint64_t now)
 {
     wg_endpoint to;
+    uint32_t vni = 0;
     char at[64];
 
-    if (ts_path_direct(&tp->path, now, &to)) {
+    if (ts_path_best(&tp->path, now, &to, &vni)) {
+        if (vni) {
+            char key[80];
+            ep_text(at, sizeof(at), &to);
+            snprintf(key, sizeof(key), "%s:vni:%u", at, (unsigned)vni);
+            if (strcmp(tp->relay_logged, key) == 0) return;
+            BT_I("%s: %s through peer relay %s:%u (%llu ms)", ts->tag, tp->name, at, (unsigned)vni,
+                 (unsigned long long)(tp->path.best_latency / 1000000ULL));
+            snprintf(tp->relay_logged, sizeof(tp->relay_logged), "%s", key);
+            memset(&tp->direct_logged, 0, sizeof(tp->direct_logged));
+            return;
+        }
         if (ep_same(&to, &tp->direct_logged)) return;
         ep_text(at, sizeof(at), &to);
         BT_I("%s: %s directly at %s (%llu ms)", ts->tag, tp->name, at,
              (unsigned long long)(tp->path.best_latency / 1000000ULL));
         tp->direct_logged = to;
-    } else if (tp->direct_logged.family) {
+        tp->relay_logged[0] = '\0';
+        tp->relay_logged_vni = 0;
+    } else if (tp->direct_logged.family || tp->relay_logged[0]) {
         BT_I("%s: %s through the relays again", ts->tag, tp->name);
         memset(&tp->direct_logged, 0, sizeof(tp->direct_logged));
+        tp->relay_logged[0] = '\0';
+        tp->relay_logged_vni = 0;
     }
 }
 
-/* WireGuard to the node: directly when a path is trusted (1); 0 - the relays. Pings go out first,
- * as ts_path asks: this send is what starts and keeps the search for a path. */
+static int relay_data_send(bt_ts* ts, const wg_endpoint* to, uint32_t vni, const uint8_t* msg, size_t len)
+{
+    static uint8_t pkt[TS_GENEVE_LEN + 65535];
+
+    if (!to || !vni || len > 65535) return 0;
+    if (!ts_geneve_put(pkt, sizeof(pkt), vni, TS_GENEVE_PROTO_WG, 0)) return 0;
+    memcpy(pkt + TS_GENEVE_LEN, msg, len);
+    return udp_send(ts, to, pkt, len + TS_GENEVE_LEN);
+}
+
+/* WireGuard to the node: directly or through a peer relay when a path is trusted (1); 0 - DERP.
+ * Pings go out first, as ts_path asks: this send is what starts and keeps the search for a path. */
 static int direct_send(bt_ts* ts, ts_peer* tp, const ts_node* n, const uint8_t* msg, size_t len, uint64_t now)
 {
     uint8_t txid[TS_PATH_INFLIGHT][TS_PATH_TXID_LEN];
     wg_endpoint pings[TS_PATH_INFLIGHT], to;
+    uint32_t vni[TS_PATH_INFLIGHT], best_vni = 0;
     size_t k;
 
     if (ts->udp < 0 || !peer_disco(ts, tp, n)) return 0;
     txids_fill(ts, txid, TS_PATH_INFLIGHT);
-    k = ts_path_send(&tp->path, now, pings, (const uint8_t(*)[TS_PATH_TXID_LEN])txid, TS_PATH_INFLIGHT);
-    if (k || tp->path.cmm_due) pings_out(ts, tp, n, pings, (const uint8_t(*)[TS_PATH_TXID_LEN])txid, k, now);
+    k = ts_path_send_v(&tp->path, now, pings, vni, (const uint8_t(*)[TS_PATH_TXID_LEN])txid, TS_PATH_INFLIGHT);
+    if (k || tp->path.cmm_due)
+        pings_out(ts, tp, n, pings, vni, (const uint8_t(*)[TS_PATH_TXID_LEN])txid, k, now);
     path_log(ts, tp, now);
-    if (!ts_path_direct(&tp->path, now, &to)) return 0;
+    if (!ts_path_best(&tp->path, now, &to, &best_vni)) return 0;
+    if (best_vni) return relay_data_send(ts, &to, best_vni, msg, len);
     return udp_send(ts, &to, msg, len);
 }
 
@@ -1307,26 +2272,81 @@ static const ts_node* node_by_disco(const bt_ts* ts, const uint8_t* key)
     return NULL;
 }
 
+/* The netmap's peer relay server candidates, into ts->rs_cand. Work toward servers that vanish is
+ * dropped, and discovery starts again over the new set. */
+static void relay_candidates_refresh(bt_ts* ts, uint64_t now)
+{
+    const ts_node* list[RELAY_SERVERS_MAX];
+    ts_rs_cand next[RELAY_SERVERS_MAX];
+    size_t n = ts_netmap_relay_servers(&ts->nm, list, RELAY_SERVERS_MAX);
+    size_t i;
+    int changed = n != ts->n_rs_cand;
+    int p;
+
+    if (n > RELAY_SERVERS_MAX) n = RELAY_SERVERS_MAX;
+    memset(next, 0, sizeof(next));
+    for (i = 0; i < n; i++) {
+        next[i].id = list[i]->id;
+        next[i].node = list[i]->key;
+        next[i].disco = list[i]->disco;
+        next[i].home_derp = list[i]->home_derp;
+        if (!changed && (next[i].id != ts->rs_cand[i].id ||
+                         memcmp(next[i].node.b, ts->rs_cand[i].node.b, WG_KEY_LEN) != 0 ||
+                         memcmp(next[i].disco.b, ts->rs_cand[i].disco.b, WG_KEY_LEN) != 0 ||
+                         next[i].home_derp != ts->rs_cand[i].home_derp))
+            changed = 1;
+    }
+    if (!changed) return;
+    memcpy(ts->rs_cand, next, sizeof(next));
+    ts->n_rs_cand = n;
+    for (p = 0; p < PEERS_MAX; p++) {
+        ts_peer* tp = ts->peers[p];
+        size_t j;
+        if (!tp) continue;
+        for (j = 0; j < PR_ALLOCS; j++) memset(&tp->alloc[j], 0, sizeof(tp->alloc[j]));
+        for (j = 0; j < PR_HS; j++) peer_relay_hs_clear(&tp->hs[j]);
+        tp->relay_disc_at = 0;
+    }
+    if (n) BT_D("%s: %u peer relay server candidate(s)", ts->tag, (unsigned)n);
+    (void)now;
+}
+
 /*
- * A disco message - over UDP from `udp_src`, or over DERP through `region` from node key `derp_src`.
- * Ping: a Pong back the same way, with the address it came from (and over UDP that address becomes a
- * candidate); Pong: the path may change; CallMeMaybe (over DERP only): the node's endpoints, pinged at
- * once. From a disco key no node of the netmap has - or over DERP from another node's key - nothing.
+ * A disco message - over UDP from `udp_src` (through Geneve with `vni` when nonzero), or over DERP
+ * through `region` from node key `derp_src`. Ping: a Pong back the same way; Pong: the path may
+ * change; CallMeMaybe: the node's endpoints, pinged at once. CallMeMaybeVia and the two Allocate
+ * messages are the peer relay protocol (over DERP only). From a disco key no node of the netmap
+ * has - or over DERP from another node's key - nothing.
  */
 static void disco_in(bt_ts* ts, const uint8_t* frame, size_t len, const wg_endpoint* udp_src, int region,
-                     const uint8_t* derp_src, uint64_t now)
+                     const uint8_t* derp_src, uint32_t vni, uint64_t now)
 {
     static const uint8_t zero[32];
     const ts_node* n = node_by_disco(ts, ts_disco_sender(frame));
     ts_peer* tp;
     ts_disco_msg m, reply;
+    uint8_t shared[WG_BOX_KEY_LEN];
 
     if (!n || memcmp(n->disco.b, zero, 32) == 0) return;
     if (derp_src && memcmp(n->key.b, derp_src, 32) != 0) return;
-    if (!(tp = peer_get(ts, n, now)) || !peer_disco(ts, tp, n)) return;
-    if (!ts_disco_open(frame, len, tp->disco_shared, &m)) return;
+    tp = peer_find(ts, n->key.b);
+    if (tp && peer_disco(ts, tp, n)) memcpy(shared, tp->disco_shared, WG_BOX_KEY_LEN);
+    else if (!ts_disco_shared(shared, n->disco.b, &ts->disco_priv)) return;
+    if (!ts_disco_open(frame, len, shared, &m)) return;
     switch (m.type) {
+    case TS_DISCO_ALLOCATE_UDP_RELAY_ENDPOINT_REQUEST:
+        if (derp_src && !udp_src && !vni)
+            relay_server_alloc_request(ts, n, derp_src, region, m.alloc.generation, m.alloc.client_disco, shared,
+                                       now);
+        break;
+    case TS_DISCO_ALLOCATE_UDP_RELAY_ENDPOINT_RESPONSE:
+        if (derp_src && !udp_src && !vni) peer_relay_alloc_response(ts, derp_src, &m.alloc, now);
+        break;
+    case TS_DISCO_CALL_ME_MAYBE_VIA:
+        if (derp_src && !udp_src && !vni) peer_relay_cmm_via(ts, n, &m.relay, now);
+        break;
     case TS_DISCO_PING:
+        if (!(tp = peer_get(ts, n, now)) || !peer_disco(ts, tp, n)) return;
         if (m.has_node_key && memcmp(m.node_key, n->key.b, 32) != 0) return;   /* not who it says */
         memset(&reply, 0, sizeof(reply));
         reply.type = TS_DISCO_PONG;
@@ -1334,29 +2354,44 @@ static void disco_in(bt_ts* ts, const uint8_t* frame, size_t len, const wg_endpo
         if (udp_src) {
             char at[64];
             ep_text(at, sizeof(at), udp_src);
-            BT_D("%s: %s pings us directly from %s", ts->tag, tp->name, at);
             reply.src = *udp_src;
-            ts_path_pinged_from(&tp->path, udp_src, now);
-            disco_send(ts, tp, n, &reply, udp_src, now);
+            if (vni) {
+                BT_D("%s: %s pings us via peer relay %s:vni:%u", ts->tag, tp->name, at, (unsigned)vni);
+                tp->last = now;
+                disco_send_udp_vni(ts, tp->disco_shared, &reply, udp_src, vni, 0, now);
+                peer_relay_hs_ping(ts, tp, n, &m, udp_src, vni, now);
+            } else {
+                BT_D("%s: %s pings us directly from %s", ts->tag, tp->name, at);
+                ts_path_pinged_from(&tp->path, udp_src, now);
+                disco_send(ts, tp, n, &reply, udp_src, 0, now);
+            }
         } else {
             reply.src.family = 4;
             memcpy(reply.src.addr, derp_magic_ip, 4);
             reply.src.port = (uint16_t)region;
-            disco_send(ts, tp, n, &reply, NULL, now);
+            disco_send(ts, tp, n, &reply, NULL, 0, now);
         }
         break;
     case TS_DISCO_PONG:
-        if (udp_src && ts_path_pong(&tp->path, m.txid, now)) path_log(ts, tp, now);
+        if (!udp_src) break;
+        if (!(tp = peer_get(ts, n, now)) || !peer_disco(ts, tp, n)) break;
+        if (vni) {
+            if (peer_relay_hs_pong(ts, tp, n, &m, udp_src, vni, now)) path_log(ts, tp, now);
+            else if (ts_path_pong(&tp->path, m.txid, now)) path_log(ts, tp, now);
+        } else if (ts_path_pong(&tp->path, m.txid, now)) {
+            path_log(ts, tp, now);
+        }
         break;
     case TS_DISCO_CALL_ME_MAYBE:
-        if (!udp_src) {
+        if (!udp_src && !vni) {
+            if (!(tp = peer_get(ts, n, now)) || !peer_disco(ts, tp, n)) break;
             if (bt_log_get_level() >= BT_LOG_DEBUG) {
                 char line[200], e[64];
-                size_t len = 0, i;
+                size_t l = 0, i;
                 line[0] = '\0';
-                for (i = 0; i < m.n_eps && len < sizeof(line); i++) {
+                for (i = 0; i < m.n_eps && l < sizeof(line); i++) {
                     ep_text(e, sizeof(e), &m.eps[i]);
-                    len += (size_t)snprintf(line + len, sizeof(line) - len, "%s%s", i ? " " : "", e);
+                    l += (size_t)snprintf(line + l, sizeof(line) - l, "%s%s", i ? " " : "", e);
                 }
                 BT_D("%s: %s asks us to call it at %s", ts->tag, tp->name, m.n_eps ? line : "(nothing)");
             }
@@ -1364,13 +2399,13 @@ static void disco_in(bt_ts* ts, const uint8_t* frame, size_t len, const wg_endpo
         }
         break;
     default:
-        break;                          /* peer relays and the like: not ours */
+        break;
     }
 }
 
 /* Datagrams on a direct-path socket (`fd`: the IPv4 one or the IPv6 one): a STUN answer from a server
- * of the running round, disco, or WireGuard from a node - the engine finds which, asked of the node
- * the address belongs to when we know it. */
+ * of the running round, a Geneve-wrapped packet from a peer relay, disco, or WireGuard from a node -
+ * the engine finds which, asked of the node the address belongs to when we know it. */
 static void udp_receive(bt_ts* ts, int fd)
 {
     static uint8_t buf[2048];
@@ -1410,8 +2445,31 @@ static void udp_receive(bt_ts* ts, int fd)
             if (ts_stun_answer(st, &src, buf, (size_t)r, now)) stun = 1;
             continue;
         }
+        {
+            uint32_t vni = 0;
+            uint16_t proto = 0;
+            int control = 0;
+            if (ts_geneve_get(buf, (size_t)r, &vni, &proto, &control)) {
+                if (proto == TS_GENEVE_PROTO_DISCO) {
+                    uint8_t* payload = buf + TS_GENEVE_LEN;
+                    size_t plen = (size_t)r - TS_GENEVE_LEN;
+                    if (!ts_disco_is(payload, plen)) continue;
+                    if (control) {
+                        relay_hs_on_challenge(ts, payload, plen, &src, vni, ts_disco_sender(payload), now);
+                    } else {
+                        disco_in(ts, payload, plen, &src, 0, NULL, vni, now);
+                    }
+                    continue;
+                }
+                if (proto == TS_GENEVE_PROTO_WG) {
+                    if ((size_t)r <= TS_GENEVE_LEN) continue;
+                    wg_device_receive(ts->dev, buf + TS_GENEVE_LEN, (size_t)r - TS_GENEVE_LEN, &label, now);
+                    continue;
+                }
+            }
+        }
         if (ts_disco_is(buf, (size_t)r)) {
-            disco_in(ts, buf, (size_t)r, &src, 0, NULL, now);
+            disco_in(ts, buf, (size_t)r, &src, 0, NULL, 0, now);
             continue;
         }
         for (i = 0; i < PEERS_MAX && !tp; i++)
@@ -1438,20 +2496,27 @@ static uint64_t direct_tick(bt_ts* ts, uint64_t now)
         const ts_node* n;
         uint8_t txid[TS_PATH_INFLIGHT][TS_PATH_TXID_LEN];
         wg_endpoint pings[TS_PATH_INFLIGHT];
+        uint32_t vni[TS_PATH_INFLIGHT];
         size_t k;
         uint64_t t;
 
         if (!tp) continue;
         n = ts_netmap_find_key(&ts->nm, tp->p.noise.public_key.b);
         if (!n || !peer_disco(ts, tp, n)) continue;
+        if (tp->path.last_send && now - tp->path.last_send <= TS_PATH_ACTIVE)
+            peer_relay_discover(ts, tp, n, now);
         txids_fill(ts, txid, TS_PATH_INFLIGHT);
-        k = ts_path_tick(&tp->path, now, pings, (const uint8_t(*)[TS_PATH_TXID_LEN])txid, TS_PATH_INFLIGHT);
-        if (k || tp->path.cmm_due) pings_out(ts, tp, n, pings, (const uint8_t(*)[TS_PATH_TXID_LEN])txid, k, now);
+        k = ts_path_tick_v(&tp->path, now, pings, vni, (const uint8_t(*)[TS_PATH_TXID_LEN])txid,
+                           TS_PATH_INFLIGHT);
+        if (k || tp->path.cmm_due)
+            pings_out(ts, tp, n, pings, vni, (const uint8_t(*)[TS_PATH_TXID_LEN])txid, k, now);
         path_log(ts, tp, now);
         t = ts_path_next(&tp->path);
         if (t < next) next = t;
         /* the trust's end is no work for ts_path_tick, but the log should say it when it comes */
-        if (tp->direct_logged.family && tp->path.trust_until && tp->path.trust_until < next) next = tp->path.trust_until;
+        if ((tp->direct_logged.family || tp->relay_logged[0]) && tp->path.trust_until &&
+            tp->path.trust_until < next)
+            next = tp->path.trust_until;
     }
     return next;
 }
@@ -1836,6 +2901,8 @@ static void netmap_applied(bt_ts* ts, const ts_netmap_result* res, uint64_t now)
         peers_sync(ts);
         if (ts->hooks.routes) ts->hooks.routes(ts->hooks.ctx, routes, n < OS_ROUTES_MAX ? n : OS_ROUTES_MAX);
     }
+    if (ch & (TS_NM_CHANGED_PEERS | TS_NM_CHANGED_FILTER | TS_NM_CHANGED_SELF | TS_NM_CHANGED_RESET))
+        relay_candidates_refresh(ts, now);
     if (ch & (TS_NM_CHANGED_SELF | TS_NM_CHANGED_DOMAIN | TS_NM_CHANGED_RESET)) cache_netmap(ts);
     if (ch & (TS_NM_CHANGED_DNS | TS_NM_CHANGED_SELF | TS_NM_CHANGED_RESET)) dns_refresh(ts);
     if (ch & TS_NM_CHANGED_FILTER) BT_D("%s: packet filter changed (taildrive caps now %d/%d)", ts->tag,
@@ -2102,6 +3169,8 @@ bt_ts* bt_ts_start(const char* id, bt_store* store, wg_device* dev, const bt_ts_
     /* before any way out through bt_ts_stop: calloc's 0 is stdin's fd */
     ts->dns_fd[0] = ts->dns_fd[1] = -1;
     ts->udp = ts->udp6 = -1;
+    ts->relay_udp = ts->relay_udp6 = -1;
+    ts->relay_next_vni = 1;
     snprintf(ts->id, sizeof(ts->id), "%s", id);
     snprintf(ts->tag, sizeof(ts->tag), "ts %s", id);
     ts->store = store;
@@ -2148,6 +3217,7 @@ bt_ts* bt_ts_start(const char* id, bt_store* store, wg_device* dev, const bt_ts_
     udp_open(ts);
     eps_refresh(ts);
     eps_compose(ts, now);
+    relay_server_start(ts);
     wg_device_up(dev, now);
 
     memset(&rio, 0, sizeof(rio));
@@ -2210,6 +3280,7 @@ void bt_ts_stop(bt_ts* ts)
         if (ts->dns_fd[i] >= 0) close(ts->dns_fd[i]);
     if (ts->udp >= 0) close(ts->udp);
     if (ts->udp6 >= 0) close(ts->udp6);
+    relay_server_stop(ts);
     for (i = 0; i < PEERS_MAX; i++) peer_drop(ts, i);
     if (ts->drive) {
         bt_drive_free(ts->drive);
@@ -2239,8 +3310,10 @@ void bt_ts_send_peer(bt_ts* ts, wg_peer* p, const uint8_t* msg, size_t len)
     /* traffic after an idle spell: our address outside the NATs asked again before the pings need it */
     ts_stun_traffic(&ts->stun, now);
     ts_stun_traffic(&ts->stun6, now);
-    /* A direct path the node answered on lately: that way (section 11a). Without one this is also
-     * what pings its candidates and asks it to call back. */
+    /* Peer relay discovery asks relay servers for an endpoint when there is no trusted direct path. */
+    if (n) peer_relay_discover(ts, tp, n, now);
+    /* A direct (or peer relay) path the node answered on lately: that way (section 11a). Without
+     * one this is also what pings its candidates and asks it to call back. */
     if (n && direct_send(ts, tp, n, msg, len, now)) {
         tp->last = now;
         return;
@@ -2349,6 +3422,18 @@ int bt_ts_pollfds(bt_ts* ts, struct pollfd* out, int cap)
         out[n].revents = 0;
         n++;
     }
+    if (ts->relay_udp >= 0 && n < cap) {
+        out[n].fd = ts->relay_udp;
+        out[n].events = POLLIN;
+        out[n].revents = 0;
+        n++;
+    }
+    if (ts->relay_udp6 >= 0 && n < cap) {
+        out[n].fd = ts->relay_udp6;
+        out[n].events = POLLIN;
+        out[n].revents = 0;
+        n++;
+    }
     if (ts->drive && n < cap) n += bt_drive_pollfds(ts->drive, out + n, cap - n);
     return n;
 }
@@ -2357,13 +3442,16 @@ int bt_ts_owns(const bt_ts* ts, int fd)
 {
     return bt_tsc_owns(ts->ctl, fd) || bt_relays_owns(ts->relays, fd) ||
            (ts->drive && bt_drive_owns(ts->drive, fd)) ||
-           (fd >= 0 && (fd == ts->dns_fd[0] || fd == ts->dns_fd[1] || fd == ts->udp || fd == ts->udp6));
+           (fd >= 0 && (fd == ts->dns_fd[0] || fd == ts->dns_fd[1] || fd == ts->udp || fd == ts->udp6 ||
+                        fd == ts->relay_udp || fd == ts->relay_udp6));
 }
 
 void bt_ts_io(bt_ts* ts, const struct pollfd* pfd)
 {
     uint64_t now = bt_now_ns();
     if (pfd->fd >= 0 && (pfd->fd == ts->udp || pfd->fd == ts->udp6)) udp_receive(ts, pfd->fd);
+    else if (pfd->fd >= 0 && (pfd->fd == ts->relay_udp || pfd->fd == ts->relay_udp6))
+        relay_server_receive(ts, pfd->fd);
     else if (pfd->fd >= 0 && (pfd->fd == ts->dns_fd[0] || pfd->fd == ts->dns_fd[1])) dns_receive(ts, pfd->fd);
     else if (bt_tsc_owns(ts->ctl, pfd->fd)) bt_tsc_io(ts->ctl, pfd, now);
     else if (ts->drive && bt_drive_owns(ts->drive, pfd->fd)) bt_drive_io(ts->drive, pfd, now);
@@ -2415,8 +3503,12 @@ uint64_t bt_ts_tick(bt_ts* ts, uint64_t now)
             next = end;
         }
     }
-    /* Direct paths: heartbeats, pings, trust running out; STUN rounds. */
+    /* Direct paths: heartbeats, pings, trust running out; peer relays; STUN rounds. */
     d = direct_tick(ts, now);
+    if (d < next) next = d;
+    d = peer_relay_tick(ts, now);
+    if (d < next) next = d;
+    d = relay_server_tick(ts, now);
     if (d < next) next = d;
     d = stun_step(ts, now);
     if (d < next) next = d;
@@ -2430,9 +3522,17 @@ uint64_t bt_ts_tick(bt_ts* ts, uint64_t now)
 /* Every direct path found so far is gone: they are searched for again from scratch. */
 static void paths_reset(bt_ts* ts)
 {
-    int i;
-    for (i = 0; i < PEERS_MAX; i++)
-        if (ts->peers[i]) ts_path_reset(&ts->peers[i]->path);
+    int i, j;
+    for (i = 0; i < PEERS_MAX; i++) {
+        ts_peer* tp = ts->peers[i];
+        if (!tp) continue;
+        ts_path_reset(&tp->path);
+        for (j = 0; j < PR_ALLOCS; j++) memset(&tp->alloc[j], 0, sizeof(tp->alloc[j]));
+        for (j = 0; j < PR_HS; j++) peer_relay_hs_clear(&tp->hs[j]);
+        tp->relay_disc_at = 0;
+        memset(&tp->direct_logged, 0, sizeof(tp->direct_logged));
+        tp->relay_logged[0] = '\0';
+    }
 }
 
 void bt_ts_net_changed(bt_ts* ts, uint64_t now)
@@ -2538,6 +3638,7 @@ void bt_ts_describe(const bt_ts* ts, bt_writer* w)
     bt_put_u64(w, "nodes", ts_netmap_count(&ts->nm));
     bt_put_u64(w, "nodes_active", (uint64_t)active);
     if (ts->drive) bt_drive_describe(ts->drive, w);
+    if (ts->relay_enabled) bt_put_u64(w, "relay_port", ts->relay_udp_port);
     bt_put_u64(w, "relay_in", st.packets_in);
     bt_put_u64(w, "relay_out", st.packets_out);
     bt_put_u64(w, "relay_dropped", st.dropped);
@@ -2574,13 +3675,20 @@ void bt_ts_node_put(const bt_ts* ts, size_t i, bt_writer* w)
     bt_put(w, "active", tp && tp->p.has_handshake ? "1" : "0");
     if (tp) {
         wg_endpoint to;
+        uint32_t vni = 0;
         bt_put_u64(w, "rx_bytes", tp->p.rx_bytes);
         bt_put_u64(w, "tx_bytes", tp->p.tx_bytes);
-        /* reached directly now (section 11a): where */
-        if (ts_path_direct(&tp->path, bt_now_ns(), &to)) {
-            char at[64];
+        /* reached directly or through a peer relay now (section 11a): where */
+        if (ts_path_best(&tp->path, bt_now_ns(), &to, &vni)) {
+            char at[80];
             ep_text(at, sizeof(at), &to);
-            bt_put(w, "direct", at);
+            if (vni) {
+                char pr[112];
+                snprintf(pr, sizeof(pr), "%s:vni:%u", at, (unsigned)vni);
+                bt_put(w, "peer_relay", pr);
+            } else {
+                bt_put(w, "direct", at);
+            }
         }
     }
 }

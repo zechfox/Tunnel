@@ -152,11 +152,15 @@ int ts_key_parse(const char* s, size_t len, const char* prefix, uint8_t out[32])
 #define TS_NODE_TAGGED          0x0400      /* Tags is not empty: an ACL-tagged node */
 #define TS_NODE_FILE_SHARING    0x0800      /* Node.CapMap: https://tailscale.com/cap/file-sharing */
 #define TS_NODE_FILE_TARGET     0x1000      /* Node.CapMap: https://tailscale.com/cap/file-sharing-target */
+#define TS_NODE_DISABLE_RELAY_CLIENT 0x2000 /* Node.CapMap: disable-relay-client */
+#define TS_NODE_DISABLE_RELAY_SERVER 0x4000 /* Node.CapMap: disable-relay-server */
+#define TS_NODE_PEER_RELAY      0x8000      /* Hostinfo.PeerRelay: willing to relay for peers */
 
 typedef struct {
     int64_t   id;                       /* NodeID */
     int64_t   user;                     /* UserID */
     int64_t   home_derp;                /* the DERP region it is reached through; 0 = unknown */
+    int64_t   cap;                      /* Node.Cap: the peer's capability version (0: absent) */
     wg_key    key;                      /* node key = its WireGuard public key */
     wg_key    disco;                    /* all zero: none */
     ts_time   key_expiry;               /* zero time: never */
@@ -326,6 +330,8 @@ typedef struct {
     uint8_t        drive_cap;               /* tailscale.com/cap/drive present (any value) */
     uint8_t        file_send;               /* https://tailscale.com/cap/file-send present */
     uint8_t        file_target;             /* https://tailscale.com/cap/file-sharing-target present */
+    uint8_t        relay_target;            /* tailscale.com/cap/relay-target present */
+    uint8_t        relay;                   /* tailscale.com/cap/relay present */
     uint8_t        n_grants;
     ts_drive_grant grants[TS_NM_FILTER_GRANTS_MAX];
 } ts_filter_rule;
@@ -405,6 +411,27 @@ typedef struct {
     size_t      arena_size, arena_used, arena_garbage;
     ts_node_in  in;                     /* scratch */
 } ts_netmap;
+
+/* --- peer relay capabilities (docs/TAILSCALE.md section 11a) ------------------------------- */
+
+/* The peer's capability version is at least 121: it understands peer relay messages. */
+int ts_node_relay_capable(const ts_node* n);
+
+/* Peer relay server candidates: nodes that may relay for us (a PacketFilter CapGrant giving the
+ * node tailscale.com/cap/relay-target to this node, not unsigned, capver >= 121). Up to `cap`
+ * nodes into `out`; returns how many there are. Ascending ID like ts_netmap_at. */
+size_t ts_netmap_relay_servers(const ts_netmap* nm, const ts_node** out, size_t cap);
+int    ts_netmap_node_is_relay_server(const ts_netmap* nm, const ts_node* n);
+
+/* Whether a peer at `addr` may allocate relay endpoints on this node: not unsigned and holding
+ * tailscale.com/cap/relay to this node. */
+int ts_netmap_peer_has_relay(const ts_netmap* nm, int family, const uint8_t* addr);
+int ts_netmap_node_has_relay(const ts_netmap* nm, const ts_node* n);
+
+/* Whether our node's netmap attributes forbid acting as a peer relay client / server. */
+int ts_netmap_self_relay_client_disabled(const ts_netmap* nm);
+int ts_netmap_self_relay_server_disabled(const ts_netmap* nm);
+
 
 /*
  * An empty netmap over the caller's memory: `cap` peer slots (at most 65534), `index` of 2 * cap

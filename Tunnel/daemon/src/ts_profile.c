@@ -222,6 +222,11 @@ size_t ts_profile_format(const ts_profile* p, char* buf, size_t cap)
     bt_put(&w, "registered", p->registered ? "1" : "0");
     if (p->has_server) put_key(&w, "server_key", &p->server);
     if (p->hostname[0]) bt_put(&w, "hostname", p->hostname);
+    if (p->relay_port) {
+        char port[8];
+        snprintf(port, sizeof(port), "%u", (unsigned)p->relay_port);
+        bt_put(&w, "relay_port", port);
+    }
     if (p->control_addr[0]) bt_put(&w, "control_addr", p->control_addr);
     if (p->tailnet[0]) bt_put(&w, "tailnet", p->tailnet);
     if (p->node_name[0]) bt_put(&w, "node_name", p->node_name);
@@ -292,6 +297,17 @@ int ts_profile_parse(ts_profile* p, char* text, size_t len)
         p->hostname[vlen] = '\0';
     }
 
+    v = bt_get_len(&b, "relay_port", &vlen);
+    if (v) {
+        unsigned long port = 0;
+        if (!vlen || vlen > 5) goto bad;
+        for (i = 0; i < vlen; i++) {
+            if (v[i] < '0' || v[i] > '9') goto bad;
+            port = port * 10 + (unsigned long)(v[i] - '0');
+        }
+        if (!port || port > 65535) goto bad;
+        p->relay_port = (uint16_t)port;
+    }
     v = bt_get_len(&b, "control_addr", &vlen);
     if (v) {
         int family;

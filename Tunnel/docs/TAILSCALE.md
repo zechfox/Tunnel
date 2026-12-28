@@ -471,6 +471,19 @@ STUN; «жёсткий» NAT (masquerade fully-random) - остаётся DERP; 
 - Не берём: проброс портов (UPnP / NAT-PMP / PCP), `EndpointSTUN4LocalPort` (у нас порт случайный), адреса
   узлов из netmap (`Node.Endpoints`) - узел шлёт их в CallMeMaybe сам, ULA-адреса.
 
+**Peer relay - сделан (2026-12-30).** Узлы сети с грантом `tailscale.com/cap/relay-target` в PacketFilter
+(и capver >= 121) - кандидаты в ретрансляторы; при отсутствии доверенного прямого пути телефон просит у них
+endpoint по DERP (`AllocateUDPRelayEndpointRequest/Response`), делает 3-way Bind (`BindUDPRelayEndpoint`,
+Challenge, Answer через Geneve/VNI) и держит путь через сервер (WireGuard и disco в Geneve) как запасной:
+прямой путь всегда лучше, доверенный прямой peer relay не заменяет. Клиент - `bt_tailscale.c` (`ts_geneve`,
+сообщения в `ts_disco`, PacketFilter-cap в `ts_netmap`, путь в `ts_path`); сервер включается ключом
+`relay_port=PORT` профиля (`profile.import`/`profile.update`), слушает UDP, отвечает на Allocate по DERP
+(право `tailscale.com/cap/relay`), связывает пару клиентов по VNI и пересылает пакеты, в Hostinfo -
+`PeerRelay:true`. В `tailscale.nodes` - `peer_relay=адрес:vni:N`, в `status` - `relay_port`; журнал -
+`through peer relay`. Ограничение сервера: адреса для Allocate - локальные адреса интерфейса маршрута по
+умолчанию (и STUN-адрес с портом сервера), STUN на самом UDP-сокете сервера не делается - за NAT нужен
+проброс порта. Проверка без сети - `daemon/test/test_ts_peerrelay.c`.
+
 ## 11b. Вход по ссылке - сделан (демон 0.3.0, сборка 31, 2026-10-23)
 
 Цель: войти в Tailscale без ключа авторизации - своим аккаунтом (Google, GitHub, Microsoft...), как в

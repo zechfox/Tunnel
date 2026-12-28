@@ -28,13 +28,15 @@ enum { PLAN_NONE = 0, PLAN_LISTED, PLAN_DONE, PLAN_UPSERT, PLAN_PATCH, PLAN_SKIP
 #define M_DERP          0x08
 #define M_ONLINE        0x10
 #define M_SEEN          0x20
+#define M_CAP           0x40
 
 /* A slot as it was before the message: removeUnwantedDiscoUpdates looks at that. */
 #define SNAP_OLD        0x01
 #define SNAP_SEEN       0x02
 
 /* The flags patchifyPeer compares (any difference: the whole node is replaced). */
-#define FLAGS_COMPARED  (TS_NODE_EXPIRED | TS_NODE_AUTHORIZED | TS_NODE_UNSIGNED | TS_NODE_WG_ONLY)
+#define FLAGS_COMPARED  (TS_NODE_EXPIRED | TS_NODE_AUTHORIZED | TS_NODE_UNSIGNED | TS_NODE_WG_ONLY | \
+                         TS_NODE_DISABLE_RELAY_CLIENT | TS_NODE_DISABLE_RELAY_SERVER)
 
 static int pfx_contains(const wg_prefix* p, int family, const uint8_t* addr);
 static int pfx_same_net(const wg_prefix* a, const wg_prefix* b);
@@ -542,7 +544,7 @@ enum {
     NF_ID, NF_STABLEID, NF_NAME, NF_USER, NF_SHARER, NF_KEY, NF_KEYEXPIRY, NF_MACHINE, NF_DISCOKEY,
     NF_ADDRESSES, NF_ALLOWEDIPS, NF_DERP, NF_HOMEDERP, NF_HOSTINFO, NF_CREATED, NF_TAGS,
     NF_PRIMARYROUTES, NF_LASTSEEN, NF_ONLINE, NF_AUTHORIZED, NF_UNSIGNED, NF_EXPIRED, NF_MASQ4,
-    NF_MASQ6, NF_WGONLY, NF_JAILED, NF_EXITDNS, NF_CAPMAP, NF_CAPABILITIES, NF_COUNT
+    NF_MASQ6, NF_WGONLY, NF_JAILED, NF_EXITDNS, NF_CAPMAP, NF_CAPABILITIES, NF_CAP, NF_COUNT
 };
 
 static const char* const node_fields[NF_COUNT] = {
@@ -550,7 +552,7 @@ static const char* const node_fields[NF_COUNT] = {
     "Addresses", "AllowedIPs", "DERP", "HomeDERP", "Hostinfo", "Created", "Tags",
     "PrimaryRoutes", "LastSeen", "Online", "MachineAuthorized", "UnsignedPeerAPIOnly", "Expired",
     "SelfNodeV4MasqAddrForThisPeer", "SelfNodeV6MasqAddrForThisPeer", "IsWireGuardOnly", "IsJailed",
-    "ExitNodeDNSResolvers", "CapMap", "Capabilities"
+    "ExitNodeDNSResolvers", "CapMap", "Capabilities", "Cap"
 };
 
 /* Reads a prefix array into out[0 .. cap), counting all of them in *count. */
@@ -610,18 +612,23 @@ static int services_read(const ts_json* d, int t, ts_node_in* in, ts_netmap_resu
 
 static int hostinfo_read(const ts_json* d, int t, ts_node_in* in, ts_netmap_result* res)
 {
-    static const char* const hi_fields[1] = { "Services" };
+    static const char* const hi_fields[2] = { "Services", "PeerRelay" };
     uint32_t seen = 0;
     int k;
 
     if (ts_json_is_null(d, t)) return 1;
     if (ts_json_type_of(d, t) != TS_JSON_OBJECT) return refuse(res, TS_NM_ERR_TYPE, d, t);
     for (k = ts_json_first(d, t); k >= 0; k = ts_json_next(d, k)) {
-        int f = field_of(d, k, hi_fields, 1);
-        if (f != 0) continue;
-        if (seen) return refuse(res, TS_NM_ERR_DUPLICATE, d, k);
-        seen = 1;
-        if (!services_read(d, k + 1, in, res)) return 0;
+        int f = field_of(d, k, hi_fields, 2), v = k + 1, set, val;
+        if (f < 0) continue;
+        if (seen & (1u << f)) return refuse(res, TS_NM_ERR_DUPLICATE, d, k);
+        seen |= 1u << f;
+        if (f == 0) {
+            if (!services_read(d, v, in, res)) return 0;
+        } else {
+            if (!get_bool(d, v, &set, &val, res)) return 0;
+            if (set && val) in->n.flags |= TS_NODE_PEER_RELAY;
+        }
     }
     return 1;
 }
@@ -643,6 +650,8 @@ static int capmap_read(const ts_json* d, int t, ts_node_in* in, ts_netmap_result
             in->n.flags |= TS_NODE_FILE_SHARING;
         else if (ts_json_key_is(d, k, "https://tailscale.com/cap/file-sharing-target"))
             in->n.flags |= TS_NODE_FILE_TARGET;
+        else if (ts_json_key_is(d, k, "disable-relay-client")) in->n.flags |= TS_NODE_DISABLE_RELAY_CLIENT;
+        else if (ts_json_key_is(d, k, "disable-relay-server")) in->n.flags |= TS_NODE_DISABLE_RELAY_SERVER;
     }
     return 1;
 }
@@ -665,6 +674,8 @@ static int caps_read(const ts_json* d, int t, ts_node_in* in, ts_netmap_result* 
             in->n.flags |= TS_NODE_FILE_SHARING;
         else if (strcmp(cap, "https://tailscale.com/cap/file-sharing-target") == 0)
             in->n.flags |= TS_NODE_FILE_TARGET;
+        else if (strcmp(cap, "disable-relay-client") == 0) in->n.flags |= TS_NODE_DISABLE_RELAY_CLIENT;
+        else if (strcmp(cap, "disable-relay-server") == 0) in->n.flags |= TS_NODE_DISABLE_RELAY_SERVER;
     }
     return 1;
 }
@@ -729,6 +740,9 @@ static int node_read(ts_netmap* nm, const ts_json* d, int t, ts_netmap_result* r
             break;
         case NF_HOMEDERP:
             if (!get_i64(d, v, &in->n.home_derp, res)) return 0;
+            break;
+        case NF_CAP:
+            if (!get_i64(d, v, &in->n.cap, res)) return 0;
             break;
         case NF_NAME:
             r = get_text(d, v, in->name, sizeof(in->name), &in->name_len, res);
@@ -826,17 +840,18 @@ static const wg_prefix* in_allowed(const ts_node_in* in, size_t* n)
 /* --------------------------------------------------------------------- a patch from the wire */
 
 enum {
-    PF_NODEID, PF_DERPREGION, PF_KEY, PF_DISCOKEY, PF_ONLINE, PF_LASTSEEN, PF_KEYEXPIRY, PF_COUNT
+    PF_NODEID, PF_DERPREGION, PF_KEY, PF_DISCOKEY, PF_ONLINE, PF_LASTSEEN, PF_KEYEXPIRY, PF_CAP, PF_COUNT
 };
 
 static const char* const patch_fields[PF_COUNT] = {
-    "NodeID", "DERPRegion", "Key", "DiscoKey", "Online", "LastSeen", "KeyExpiry"
+    "NodeID", "DERPRegion", "Key", "DiscoKey", "Online", "LastSeen", "KeyExpiry", "Cap"
 };
 
 typedef struct {
     int64_t id;
     int64_t derp;                       /* 0: unchanged */
-    int     has_key, has_disco, has_online, online, has_seen, has_expiry;
+    int64_t cap;                        /* PF_CAP */
+    int     has_key, has_disco, has_online, online, has_seen, has_expiry, has_cap;
     wg_key  key, disco;
     ts_time seen, expiry;
 } patch_in;
@@ -850,7 +865,7 @@ static int patch_read(const ts_json* d, int t, patch_in* p, ts_netmap_result* re
     for (k = ts_json_first(d, t); k >= 0; k = ts_json_next(d, k)) {
         int f = field_of(d, k, patch_fields, PF_COUNT), v = k + 1;
 
-        if (f < 0) continue;                    /* Cap, CapMap, Endpoints, KeySignature: not ours */
+        if (f < 0) continue;                    /* CapMap, Endpoints, KeySignature: not ours */
         if (seen & (1u << f)) return refuse(res, TS_NM_ERR_DUPLICATE, d, k);
         seen |= 1u << f;
         switch (f) {
@@ -874,6 +889,10 @@ static int patch_read(const ts_json* d, int t, patch_in* p, ts_netmap_result* re
             break;
         case PF_KEYEXPIRY:
             if (!get_time(d, v, &p->expiry, &p->has_expiry, res)) return 0;
+            break;
+        case PF_CAP:
+            if (!get_i64(d, v, &p->cap, res)) return 0;
+            p->has_cap = 1;
             break;
         }
     }
@@ -1915,6 +1934,8 @@ static int capgrant_read(const ts_json* d, int t, ts_filter_rule* out, int* kept
                 if (strcmp(cap, "tailscale.com/cap/drive-sharer") == 0) r.sharer = 1;
                 else if (strcmp(cap, "https://tailscale.com/cap/file-send") == 0) r.file_send = 1;
                 else if (strcmp(cap, "https://tailscale.com/cap/file-sharing-target") == 0) r.file_target = 1;
+                else if (strcmp(cap, "tailscale.com/cap/relay-target") == 0) r.relay_target = 1;
+                else if (strcmp(cap, "tailscale.com/cap/relay") == 0) r.relay = 1;
             }
         } else {                                        /* CapMap */
             int j;
@@ -1937,29 +1958,41 @@ static int capgrant_read(const ts_json* d, int t, ts_filter_rule* out, int* kept
                     ts_json_type vt = ts_json_type_of(d, j + 1);
                     if (vt != TS_JSON_NULL && vt != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, j + 1);
                     r.file_target = 1;
+                } else if (ts_json_key_is(d, j, "tailscale.com/cap/relay-target")) {
+                    ts_json_type vt = ts_json_type_of(d, j + 1);
+                    if (vt != TS_JSON_NULL && vt != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, j + 1);
+                    r.relay_target = 1;
+                } else if (ts_json_key_is(d, j, "tailscale.com/cap/relay")) {
+                    ts_json_type vt = ts_json_type_of(d, j + 1);
+                    if (vt != TS_JSON_NULL && vt != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, j + 1);
+                    r.relay = 1;
                 }
             }
         }
     }
-    if (out && (r.sharer || r.drive_cap || r.n_grants || r.file_send || r.file_target) && r.n_dsts) {
+    if (out && (r.sharer || r.drive_cap || r.n_grants || r.file_send || r.file_target ||
+                r.relay_target || r.relay) && r.n_dsts) {
         *out = r;
         *kept = 1;
     } else {
-        *kept = r.sharer || r.drive_cap || r.n_grants || r.file_send || r.file_target;
+        *kept = r.sharer || r.drive_cap || r.n_grants || r.file_send || r.file_target ||
+                r.relay_target || r.relay;
         if (*kept) res->filter_dropped++;
     }
     (void)ok;
     return 1;
 }
 
-/* One FilterRule: keep only its CapGrants that mention Taildrive. */
+/* One FilterRule: keep only its CapGrants that mention Taildrive/peer relay. Read in two passes:
+ * control's JSON may put CapGrant before SrcIPs (Go's unmarshal does not care about key order, and
+ * v1.104 writes CapGrant first); the source match must be complete before each CapGrant is copied. */
 static int filter_rule_read(const ts_json* d, int t, ts_filter_rule* out, size_t cap, size_t* n,
                             ts_netmap_result* res)
 {
     static const char* const rule_fields[2] = { "SrcIPs", "CapGrant" };
     ts_filter_rule base;
     uint32_t seen = 0;
-    int k, e;
+    int k, e, cg = -1;
 
     memset(&base, 0, sizeof(base));
     if (ts_json_is_null(d, t)) return 1;
@@ -1984,19 +2017,21 @@ static int filter_rule_read(const ts_json* d, int t, ts_filter_rule* out, size_t
             ts_json_type ty = ts_json_type_of(d, v);
             if (ty == TS_JSON_NULL) continue;
             if (ty != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, v);
-            for (e = ts_json_first(d, v); e >= 0; e = ts_json_next(d, e)) {
-                ts_filter_rule one;
-                int kept = 0;
-                if (!capgrant_read(d, e, out ? &one : &one, &kept, res)) return 0;
-                if (!kept) continue;
-                one.src_any = base.src_any;
-                one.n_srcs = base.n_srcs;
-                memcpy(one.srcs, base.srcs, base.n_srcs * sizeof(base.srcs[0]));
-                if (out) {
-                    if (*n < cap) out[(*n)++] = one;
-                    else res->filter_dropped++;
-                }
-            }
+            cg = v;
+        }
+    }
+    if (cg < 0) return 1;
+    for (e = ts_json_first(d, cg); e >= 0; e = ts_json_next(d, e)) {
+        ts_filter_rule one;
+        int kept = 0;
+        if (!capgrant_read(d, e, &one, &kept, res)) return 0;
+        if (!kept) continue;
+        one.src_any = base.src_any;
+        one.n_srcs = base.n_srcs;
+        memcpy(one.srcs, base.srcs, base.n_srcs * sizeof(base.srcs[0]));
+        if (out) {
+            if (*n < cap) out[(*n)++] = one;
+            else res->filter_dropped++;
         }
     }
     return 1;
@@ -2268,6 +2303,7 @@ static int patchify(const ts_netmap* nm, const ts_node* was, uint8_t* mask)
         was->n_addrs != in->n_addrs || memcmp(ts_node_addrs(nm, was), in->addrs, in->n_addrs * PFX) != 0 ||
         was->n_allowed != n_allowed || memcmp(ts_node_allowed(nm, was), allowed, n_allowed * PFX) != 0)
         return 0;
+    if (was->cap != n->cap) m |= M_CAP;
     if (memcmp(was->key.b, n->key.b, WG_KEY_LEN) != 0) m |= M_KEY;
     if (ts_time_cmp(was->key_expiry, n->key_expiry) != 0) m |= M_EXPIRY;
     if (memcmp(was->disco.b, n->disco.b, WG_KEY_LEN) != 0) m |= M_DISCO;
@@ -2428,6 +2464,7 @@ static void patch_put(ts_netmap* nm, ts_node* x, const patch_in* p)
         x->flags |= TS_NODE_SEEN;
     }
     if (p->has_expiry) x->key_expiry = p->expiry;
+    if (p->has_cap) x->cap = p->cap;
     x->gen = nm->gen;
 }
 
@@ -2526,6 +2563,7 @@ static void commit_delta(ts_netmap* nm, const ts_json* d, const msg_in* m, ts_ti
         s = slot_live(nm, n->id);
         if (s < 0 || nm->nodes[s].plan != PLAN_PATCH) continue;
         x = &nm->nodes[s];
+        if (x->mask & M_CAP) x->cap = n->cap;
         if (x->mask & M_KEY) x->key = n->key;
         if (x->mask & M_EXPIRY) x->key_expiry = n->key_expiry;
         if (x->mask & M_DISCO) x->disco = n->disco;
@@ -2934,6 +2972,92 @@ int ts_netmap_peer_has_file_target(const ts_netmap* nm, int family, const uint8_
         for (j = 0; j < f->n; j++)
             if (f->rules[j].file_target && filter_rule_matches(nm, &f->rules[j], family, addr)) return 1;
     }
+    return 0;
+}
+
+int ts_node_relay_capable(const ts_node* n)
+{
+    return n && n->cap >= 121;
+}
+
+int ts_netmap_self_relay_client_disabled(const ts_netmap* nm)
+{
+    return nm && nm->has_self && (nm->self.flags & TS_NODE_DISABLE_RELAY_CLIENT);
+}
+
+int ts_netmap_self_relay_server_disabled(const ts_netmap* nm)
+{
+    return nm && nm->has_self && (nm->self.flags & TS_NODE_DISABLE_RELAY_SERVER);
+}
+
+/* The filter grants `cap` from the node `src`'s address to this node (filter.CapsWithValues). */
+static int node_has_cap(const ts_netmap* nm, const ts_node* src, int relay_self)
+{
+    const wg_prefix* sa;
+    size_t i, j;
+
+    if (!nm || !nm->has_self || !src) return 0;
+    if (src->flags & TS_NODE_UNSIGNED) return 0;
+    sa = ts_node_addrs(nm, src);
+    for (i = 0; i < src->n_addrs; i++) {
+        int family = sa[i].family;
+        if (!family) continue;
+        for (j = 0; j < TS_NM_FILTERS_MAX; j++) {
+            const ts_named_filter* f = &nm->filters[j];
+            size_t r;
+            if (!f->used) continue;
+            for (r = 0; r < f->n; r++) {
+                const ts_filter_rule* rule = &f->rules[r];
+                if (relay_self ? !rule->relay : !rule->relay_target) continue;
+                if (filter_rule_matches(nm, rule, family, sa[i].addr)) return 1;
+            }
+        }
+    }
+    return 0;
+}
+
+int ts_netmap_node_is_relay_server(const ts_netmap* nm, const ts_node* n)
+{
+    static const uint8_t zero[WG_KEY_LEN];
+
+    if (!nm || !n || !nm->has_self || n->id == nm->self.id) return 0;
+    if (!ts_node_relay_capable(n)) return 0;
+    if (memcmp(n->key.b, zero, WG_KEY_LEN) == 0 || memcmp(n->disco.b, zero, WG_KEY_LEN) == 0) return 0;
+    return node_has_cap(nm, n, 0);
+}
+
+size_t ts_netmap_relay_servers(const ts_netmap* nm, const ts_node** out, size_t cap)
+{
+    size_t i, n = 0;
+
+    if (!nm) return 0;
+    for (i = 0; i < nm->n; i++) {
+        const ts_node* x = &nm->nodes[nm->by_id[i]];
+        if (!ts_netmap_node_is_relay_server(nm, x)) continue;
+        if (out && n < cap) out[n] = x;
+        n++;
+    }
+    return n;
+}
+
+int ts_netmap_node_has_relay(const ts_netmap* nm, const ts_node* n)
+{
+    return node_has_cap(nm, n, 1);
+}
+
+int ts_netmap_peer_has_relay(const ts_netmap* nm, int family, const uint8_t* addr)
+{
+    const ts_node* n;
+    const wg_prefix* a;
+    size_t i;
+
+    if (!nm || !nm->has_self) return 0;
+    n = ts_netmap_find_addr(nm, family, addr, ts_time_zero());
+    if (!n || (n->flags & TS_NODE_UNSIGNED)) return 0;
+    a = ts_node_addrs(nm, n);
+    for (i = 0; i < n->n_addrs; i++)
+        if (a[i].family == family && pfx_contains(&a[i], family, addr))
+            return node_has_cap(nm, n, 1);
     return 0;
 }
 

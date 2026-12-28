@@ -15,6 +15,7 @@
  *   server_key=<64 hex>                            control's Noise key from /key (a cache)
  *   control_addr=<ip>                              where control's name led last (a cache)
  *   hostname=<label>                               the name the node asks for in the tailnet
+ *   relay_port=<1..65535>                          act as a peer relay server on this UDP port
  *   tailnet=, node_name=, address=                 the last netmap's, for the screens (a cache)
  *
  * The caches may go stale or be dropped at any time: nothing breaks without them.
@@ -72,6 +73,7 @@ typedef struct {
     int     has_server;
     char    hostname[TS_HOSTNAME_MAX + 1];     /* "" = TS_HOSTNAME_DEFAULT */
     char    control_addr[TS_ADDR_TEXT_MAX];
+    uint16_t relay_port;                       /* 0: peer relay server off */
     char    tailnet[TS_TEXT_MAX + 1];
     char    node_name[TS_TEXT_MAX + 1];
     char    address[TS_PROFILE_ADDRS][TS_ADDR_TEXT_MAX];

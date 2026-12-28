@@ -57,6 +57,8 @@ typedef struct {
 typedef struct {
     uint8_t     txid[TS_PATH_TXID_LEN];
     wg_endpoint to;
+    uint32_t    vni;                    /* nonzero: through a peer relay server */
+    uint8_t     relay_disco[32];        /* the server's disco key for a relay path */
     uint64_t    sent;                   /* 0: a free slot */
 } ts_path_ping;
 
@@ -64,7 +66,9 @@ typedef struct {
     ts_path_cand cand[TS_PATH_CANDS];
     size_t       n;
     ts_path_ping inflight[TS_PATH_INFLIGHT];
-    wg_endpoint  best;                  /* family 0: none */
+    wg_endpoint  best;                  /* family 0: none; direct or peer relay */
+    uint32_t     best_vni;              /* nonzero: best is a peer relay path */
+    uint8_t      best_relay_disco[32];  /* relay server's disco key for a relay best */
     uint64_t     best_latency;
     uint64_t     trust_until;           /* the best carries traffic before this */
     uint64_t     last_full;             /* the last round of pings to every candidate; 0: none yet */
@@ -90,8 +94,17 @@ void ts_path_call_me_maybe(ts_path* p, const wg_endpoint* eps, size_t n, uint64_
 /* A ping from the node arrived from `src` (over UDP): a candidate for 45 s. */
 void ts_path_pinged_from(ts_path* p, const wg_endpoint* src, uint64_t now);
 
-/* 1 and the address when the traffic may go directly now; 0: over DERP. */
+/* 1 and the address when the traffic may go directly now; 0: over DERP or a peer relay. */
 int ts_path_direct(const ts_path* p, uint64_t now, wg_endpoint* to);
+
+/* 1 when any UDP path may carry traffic now (direct first, else peer relay): the address and its
+ * VNI (0 for direct, nonzero for peer relay; may be NULL). */
+int ts_path_best(const ts_path* p, uint64_t now, wg_endpoint* to, uint32_t* vni);
+
+/* A peer relay endpoint answered our handshake ping: install it as the best path if no direct path
+ * is trusted, it is the same server, or it is better (direct always wins over relay). */
+void ts_path_relay_ready(ts_path* p, const wg_endpoint* to, uint32_t vni,
+                         const uint8_t server_disco[32], uint64_t latency, uint64_t now);
 
 /*
  * Traffic for the node now (ts_path_send) or the clock (ts_path_tick): the pings due, at most `cap`,
@@ -100,6 +113,11 @@ int ts_path_direct(const ts_path* p, uint64_t now, wg_endpoint* to);
  */
 size_t ts_path_send(ts_path* p, uint64_t now, wg_endpoint* to, const uint8_t (*txid)[TS_PATH_TXID_LEN], size_t cap);
 size_t ts_path_tick(ts_path* p, uint64_t now, wg_endpoint* to, const uint8_t (*txid)[TS_PATH_TXID_LEN], size_t cap);
+/* The same, also saying which VNI each ping goes through (0: directly). */
+size_t ts_path_send_v(ts_path* p, uint64_t now, wg_endpoint* to, uint32_t* vni,
+                      const uint8_t (*txid)[TS_PATH_TXID_LEN], size_t cap);
+size_t ts_path_tick_v(ts_path* p, uint64_t now, wg_endpoint* to, uint32_t* vni,
+                      const uint8_t (*txid)[TS_PATH_TXID_LEN], size_t cap);
 
 /* 1 once after a round of pings went out: time for a CallMeMaybe over DERP. */
 int ts_path_take_cmm(ts_path* p);

@@ -297,6 +297,22 @@ static int ts_save(client* c, const char* cmd, const bt_meta* m, const ts_profil
     return ok;
 }
 
+/* relay_port=NNN (1..65535) or 0 to turn the peer relay server off. 1 when parsed. */
+static int parse_relay_port(const char* v, size_t len, uint16_t* out)
+{
+    unsigned long port = 0;
+    size_t i;
+
+    if (!v || !len || len > 5) return 0;
+    for (i = 0; i < len; i++) {
+        if (v[i] < '0' || v[i] > '9') return 0;
+        port = port * 10 + (unsigned long)(v[i] - '0');
+    }
+    if (port > 65535) return 0;
+    *out = (uint16_t)port;
+    return 1;
+}
+
 /*
  * How a Tailscale profile logs in: authkey=<key>, or login=link - by a link the user opens on another
  * device (docs/TAILSCALE.md, section 11b). One of the two; 1 when the request says which, `*link` set
@@ -334,10 +350,12 @@ static int login_kind(client* c, const char* cmd, const char* key, size_t alen, 
  */
 static void import_tailscale(client* c, const char* cmd, const char* name, size_t nlen)
 {
-    size_t alen, ulen, hlen;
+    size_t alen, ulen, hlen, rplen;
     const char* key = bt_get_len(&req, "authkey", &alen);
     const char* control = bt_get_len(&req, "control", &ulen);
     const char* host = bt_get_len(&req, "hostname", &hlen);
+    const char* rp = bt_get_len(&req, "relay_port", &rplen);
+    uint16_t relay_port = 0;
     ts_profile p;
     ts_url u;
     bt_meta m;
@@ -355,6 +373,10 @@ static void import_tailscale(client* c, const char* cmd, const char* name, size_
         reply_err(c, cmd, BT_ERR_REQUEST, "hostname= is not one DNS label (1-63 of A-Z, a-z, 0-9, -)", 0);
         return;
     }
+    if (rp && !parse_relay_port(rp, rplen, &relay_port)) {
+        reply_err(c, cmd, BT_ERR_REQUEST, "relay_port= is not a UDP port (1-65535) or 0", 0);
+        return;
+    }
     memset(&m, 0, sizeof(m));
     if (!bt_store_new_id(O.store, NULL, m.id)) {
         reply_err(c, cmd, BT_ERR_SYSTEM, "no id", 0);
@@ -365,6 +387,7 @@ static void import_tailscale(client* c, const char* cmd, const char* name, size_
         return;
     }
     if (host) memcpy(p.hostname, host, hlen + 1);
+    p.relay_port = relay_port;
     memcpy(m.name, name, nlen + 1);
     snprintf(m.type, sizeof(m.type), "%s", BT_TYPE_TAILSCALE);
     bt_wall(&sec, &nsec);
@@ -404,6 +427,7 @@ static void get_tailscale(client* c, const char* cmd, const bt_meta* m)
     }
     if (p.tailnet[0]) bt_put(&w, "tailnet", p.tailnet);
     if (p.node_name[0]) bt_put(&w, "node_name", p.node_name);
+    if (p.relay_port) bt_put_u64(&w, "relay_port", p.relay_port);
     for (i = 0; i < p.n_address; i++) bt_put(&w, "address", p.address[i]);
     ts_profile_wipe(&p);
     reply_ok(c, &w);
@@ -411,7 +435,8 @@ static void get_tailscale(client* c, const char* cmd, const bt_meta* m)
 
 /* profile.update authkey= (or login=link, `key` NULL): logging in again - a new node key, the old one
  * named (section 3). */
-static int relogin_tailscale(client* c, const char* cmd, const bt_meta* m, const char* key, size_t alen)
+static int relogin_tailscale(client* c, const char* cmd, const bt_meta* m, const char* key, size_t alen,
+                             int have_relay, uint16_t relay_port)
 {
     ts_profile p;
     char k[TS_AUTHKEY_MAX + 1] = "";
@@ -428,12 +453,14 @@ static int relogin_tailscale(client* c, const char* cmd, const bt_meta* m, const
         reply_err(c, cmd, BT_ERR_SYSTEM, "no keys", 0);
         return 0;
     }
+    if (have_relay) p.relay_port = relay_port;
     ok = ts_save(c, cmd, m, &p);
     ts_profile_wipe(&p);
     wg_wipe(k, sizeof(k));
     if (ok) BT_I("profile %s: %s, a new node key", m->id, key ? "a new auth key" : "a login by a link");
     return ok;
 }
+
 
 /* --------------------------------------------------------------------- profiles */
 
@@ -612,18 +639,32 @@ static void cmd_profile_update(client* c)
     const char* cmd = "profile.update";
     bt_meta m;
     const char* id = arg_profile(c, cmd, &m);
-    size_t nlen, clen, alen;
+    size_t nlen, clen, alen, rplen;
     const char* name;
     const char* conf;
     const char* authkey;
+    const char* rp;
+    uint16_t relay_port = 0;
     uint64_t order;
-    int r, awg = 0, relogin = 0, link = 0;
+    int r, awg = 0, relogin = 0, link = 0, have_relay = 0;
     bt_writer w;
 
     if (!id) return;
     name = bt_get_len(&req, "name", &nlen);
     conf = bt_get_len(&req, "conf", &clen);
     authkey = bt_get_len(&req, "authkey", &alen);
+    rp = bt_get_len(&req, "relay_port", &rplen);
+    if (!is_tailscale(&m) && rp) {
+        reply_err(c, cmd, BT_ERR_REQUEST, "relay_port= is for Tailscale profiles", 0);
+        return;
+    }
+    if (rp) {
+        if (!parse_relay_port(rp, rplen, &relay_port)) {
+            reply_err(c, cmd, BT_ERR_REQUEST, "relay_port= is not a UDP port (1-65535) or 0", 0);
+            return;
+        }
+        have_relay = 1;
+    }
     if (is_tailscale(&m) && conf) {
         reply_err(c, cmd, BT_ERR_REQUEST, "a Tailscale profile has no .conf: log in again with authkey= or login=link", 0);
         return;
@@ -656,7 +697,14 @@ static void cmd_profile_update(client* c)
         m.n_resolved = 0;                   /* the endpoints may be other names now */
     }
     if (relogin) {
-        if (!relogin_tailscale(c, cmd, &m, link ? NULL : authkey, alen)) return;    /* saves the .meta too */
+        if (!relogin_tailscale(c, cmd, &m, link ? NULL : authkey, alen, have_relay, relay_port)) return;
+    } else if (is_tailscale(&m) && have_relay) {
+        ts_profile p;
+        if (!ts_load(c, cmd, m.id, &p)) return;
+        p.relay_port = relay_port;
+        r = ts_save(c, cmd, &m, &p);
+        ts_profile_wipe(&p);
+        if (!r) return;
     } else if (!bt_store_save(O.store, &m, conf, conf ? clen : 0)) {
         reply_err(c, cmd, BT_ERR_SYSTEM, strerror(errno), 0);
         return;

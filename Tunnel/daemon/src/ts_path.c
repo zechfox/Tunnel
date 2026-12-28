@@ -69,14 +69,18 @@ static int bonus(const wg_endpoint* e)
     return points;
 }
 
-/* magicsock's betterAddr: is `a` (latency `al`) a better path than `b` (latency `bl`; family 0: none)? */
-static int better(const wg_endpoint* a, uint64_t al, const wg_endpoint* b, uint64_t bl)
+/* magicsock's betterAddr: is `a` (latency `al`, VNI `av`) a better path than `b` (latency `bl`,
+ * VNI `bv`; family 0: none)? Direct addresses beat peer relay paths. */
+static int better_path(const wg_endpoint* a, uint64_t al, uint32_t av, const wg_endpoint* b, uint64_t bl,
+                       uint32_t bv)
 {
     int ap = 0, bp = 0;
 
-    if (b->family && ep_same(a, b)) return 0;
+    if (b->family && ep_same(a, b) && (av != 0) == (bv != 0) && (!av || av == bv)) return 0;
     if (!b->family) return 1;
     if (!a->family) return 0;
+    if (!av && bv) return 1;                        /* direct beats a peer relay */
+    if (av && !bv) return 0;
     /* how much faster than the slower one, in percent */
     if (al > bl && al > 0) bp = (int)(100 - (bl * 100) / al);
     else if (bl > 0) ap = (int)(100 - (al * 100) / bl);
@@ -84,6 +88,11 @@ static int better(const wg_endpoint* a, uint64_t al, const wg_endpoint* b, uint6
     bp += bonus(b);
     if (ap <= 1 && bp == 0) return 0;               /* less than 1 %: no flapping */
     return ap > bp;
+}
+
+static int better(const wg_endpoint* a, uint64_t al, const wg_endpoint* b, uint64_t bl)
+{
+    return better_path(a, al, 0, b, bl, 0);
 }
 
 /* --------------------------------------------------------------------- candidates */
@@ -99,6 +108,8 @@ static int cand_find(const ts_path* p, const wg_endpoint* e)
 static void best_clear(ts_path* p)
 {
     memset(&p->best, 0, sizeof(p->best));
+    memset(p->best_relay_disco, 0, sizeof(p->best_relay_disco));
+    p->best_vni = 0;
     p->best_latency = 0;
     p->trust_until = 0;
 }
@@ -193,10 +204,11 @@ static void expire(ts_path* p, uint64_t now)
 }
 
 /* A ping in flight to `e`: the oldest one makes room when all are taken. */
-static void ping_start(ts_path* p, const wg_endpoint* e, const uint8_t txid[TS_PATH_TXID_LEN], uint64_t now)
+static void ping_start_path(ts_path* p, const wg_endpoint* e, uint32_t vni, const uint8_t* relay_disco,
+                            const uint8_t txid[TS_PATH_TXID_LEN], uint64_t now)
 {
     size_t i, slot = 0;
-    int c = cand_find(p, e);
+    int c = vni ? -1 : cand_find(p, e);
 
     for (i = 0; i < TS_PATH_INFLIGHT; i++) {
         if (!p->inflight[i].sent) {
@@ -207,8 +219,16 @@ static void ping_start(ts_path* p, const wg_endpoint* e, const uint8_t txid[TS_P
     }
     memcpy(p->inflight[slot].txid, txid, TS_PATH_TXID_LEN);
     p->inflight[slot].to = *e;
+    p->inflight[slot].vni = vni;
+    if (vni && relay_disco) memcpy(p->inflight[slot].relay_disco, relay_disco, 32);
+    else memset(p->inflight[slot].relay_disco, 0, 32);
     p->inflight[slot].sent = now ? now : 1;
     if (c >= 0) p->cand[c].last_ping = now ? now : 1;
+}
+
+static void ping_start(ts_path* p, const wg_endpoint* e, const uint8_t txid[TS_PATH_TXID_LEN], uint64_t now)
+{
+    ping_start_path(p, e, 0, NULL, txid, now);
 }
 
 /* Every candidate not pinged for 5 s. */
@@ -241,27 +261,63 @@ static int active(const ts_path* p, uint64_t now)
     return p->last_send && now - p->last_send <= TS_PATH_ACTIVE;
 }
 
-int ts_path_direct(const ts_path* p, uint64_t now, wg_endpoint* to)
+int ts_path_best(const ts_path* p, uint64_t now, wg_endpoint* to, uint32_t* vni)
 {
     if (!p->best.family || now >= p->trust_until) return 0;
     if (to) *to = p->best;
+    if (vni) *vni = p->best_vni;
     return 1;
 }
 
-size_t ts_path_send(ts_path* p, uint64_t now, wg_endpoint* to, const uint8_t (*txid)[TS_PATH_TXID_LEN], size_t cap)
+int ts_path_direct(const ts_path* p, uint64_t now, wg_endpoint* to)
+{
+    uint32_t vni;
+    if (!ts_path_best(p, now, to, &vni) || vni) return 0;
+    return 1;
+}
+
+void ts_path_relay_ready(ts_path* p, const wg_endpoint* to, uint32_t vni,
+                         const uint8_t server_disco[32], uint64_t latency, uint64_t now)
+{
+    int trusted = p->best.family && now < p->trust_until;
+    int same_server = p->best_vni && server_disco && memcmp(p->best_relay_disco, server_disco, 32) == 0;
+
+    if (vni == 0 || !to || !to->family) return;
+    if (!trusted || same_server || better_path(to, latency, vni, &p->best, p->best_latency, p->best_vni)) {
+        p->best = *to;
+        p->best_vni = vni;
+        if (server_disco) memcpy(p->best_relay_disco, server_disco, 32);
+        else memset(p->best_relay_disco, 0, sizeof(p->best_relay_disco));
+        p->best_latency = latency;
+        p->trust_until = now + TS_PATH_TRUST;
+    }
+}
+
+size_t ts_path_send_v(ts_path* p, uint64_t now, wg_endpoint* to, uint32_t* vni,
+                      const uint8_t (*txid)[TS_PATH_TXID_LEN], size_t cap)
 {
     size_t k = 0;
 
     expire(p, now);
     if (!active(p, now)) p->last_heartbeat = now;      /* a session starts: heartbeats from now on */
     p->last_send = now ? now : 1;
-    if (!ts_path_direct(p, now, NULL)) k = round_all(p, now, to, txid, cap, 0, 1);
+    if (!ts_path_best(p, now, NULL, NULL)) k = round_all(p, now, to, txid, cap, 0, 1);
+    if (vni) {
+        size_t i;
+        for (i = 0; i < k; i++) vni[i] = 0;
+    }
     return k;
 }
 
-size_t ts_path_tick(ts_path* p, uint64_t now, wg_endpoint* to, const uint8_t (*txid)[TS_PATH_TXID_LEN], size_t cap)
+size_t ts_path_send(ts_path* p, uint64_t now, wg_endpoint* to, const uint8_t (*txid)[TS_PATH_TXID_LEN], size_t cap)
 {
-    size_t k = 0;
+    return ts_path_send_v(p, now, to, NULL, txid, cap);
+}
+
+size_t ts_path_tick_v(ts_path* p, uint64_t now, wg_endpoint* to, uint32_t* vni,
+                      const uint8_t (*txid)[TS_PATH_TXID_LEN], size_t cap)
+{
+    size_t k = 0, i, before;
 
     expire(p, now);
     /* the session is over: no more heartbeats - and none left in ts_path_next to wake for */
@@ -269,17 +325,30 @@ size_t ts_path_tick(ts_path* p, uint64_t now, wg_endpoint* to, const uint8_t (*t
     /* a CallMeMaybe came: every candidate, no CallMeMaybe back */
     if (p->ping_all) {
         p->ping_all = 0;
+        before = k;
         k = round_all(p, now, to, txid, cap, k, 0);
+        if (vni) for (i = before; i < k; i++) vni[i] = 0;
     }
     if (active(p, now) && now - p->last_heartbeat >= TS_PATH_HEARTBEAT) {
         p->last_heartbeat = now;
         if (p->best.family && k < cap) {
-            ping_start(p, &p->best, txid[k], now);
-            to[k++] = p->best;
+            ping_start_path(p, &p->best, p->best_vni, p->best_relay_disco, txid[k], now);
+            to[k] = p->best;
+            if (vni) vni[k] = p->best_vni;
+            k++;
         }
-        if (want_full(p, now)) k = round_all(p, now, to, txid, cap, k, 1);
+        if (want_full(p, now)) {
+            before = k;
+            k = round_all(p, now, to, txid, cap, k, 1);
+            if (vni) for (i = before; i < k; i++) vni[i] = 0;
+        }
     }
     return k;
+}
+
+size_t ts_path_tick(ts_path* p, uint64_t now, wg_endpoint* to, const uint8_t (*txid)[TS_PATH_TXID_LEN], size_t cap)
+{
+    return ts_path_tick_v(p, now, to, NULL, txid, cap);
 }
 
 int ts_path_take_cmm(ts_path* p)
@@ -293,20 +362,43 @@ int ts_path_pong(ts_path* p, const uint8_t txid[TS_PATH_TXID_LEN], uint64_t now)
 {
     size_t i;
     wg_endpoint to;
+    uint32_t vni;
+    uint8_t relay_disco[32];
     uint64_t latency;
 
     for (i = 0; i < TS_PATH_INFLIGHT; i++)
         if (p->inflight[i].sent && memcmp(p->inflight[i].txid, txid, TS_PATH_TXID_LEN) == 0) break;
     if (i == TS_PATH_INFLIGHT) return 0;
     to = p->inflight[i].to;
+    vni = p->inflight[i].vni;
+    memcpy(relay_disco, p->inflight[i].relay_disco, 32);
     latency = now > p->inflight[i].sent ? now - p->inflight[i].sent : 0;
     p->inflight[i].sent = 0;
-    if (cand_find(p, &to) < 0 && !(p->best.family && ep_same(&p->best, &to))) return 1;   /* no longer ours */
-    if (better(&to, latency, &p->best, p->best_latency) || now >= p->trust_until) {
+    if (vni) {
+        if (!(p->best.family && ep_same(&p->best, &to) && p->best_vni == vni)) {
+            if (p->best.family && now < p->trust_until &&
+                !better_path(&to, latency, vni, &p->best, p->best_latency, p->best_vni))
+                return 1;
+            p->best = to;
+            p->best_vni = vni;
+            memcpy(p->best_relay_disco, relay_disco, 32);
+            p->best_latency = latency;
+        }
+        if (ep_same(&p->best, &to) && p->best_vni == vni) {
+            p->best_latency = latency;
+            p->trust_until = now + TS_PATH_TRUST;
+        }
+        return 1;
+    }
+    if (cand_find(p, &to) < 0 && !(p->best.family && ep_same(&p->best, &to) && p->best_vni == 0))
+        return 1;                                                                       /* no longer ours */
+    if (better_path(&to, latency, 0, &p->best, p->best_latency, p->best_vni) || now >= p->trust_until) {
         p->best = to;
+        p->best_vni = 0;
+        memset(p->best_relay_disco, 0, sizeof(p->best_relay_disco));
         p->best_latency = latency;
     }
-    if (ep_same(&p->best, &to)) {
+    if (ep_same(&p->best, &to) && p->best_vni == 0) {
         p->best_latency = latency;
         p->trust_until = now + TS_PATH_TRUST;
     }
@@ -315,7 +407,7 @@ int ts_path_pong(ts_path* p, const uint8_t txid[TS_PATH_TXID_LEN], uint64_t now)
 
 int ts_path_knows(const ts_path* p, const wg_endpoint* src)
 {
-    return cand_find(p, src) >= 0 || (p->best.family && ep_same(&p->best, src));
+    return cand_find(p, src) >= 0 || (p->best.family && p->best_vni == 0 && ep_same(&p->best, src));
 }
 
 uint64_t ts_path_next(const ts_path* p)

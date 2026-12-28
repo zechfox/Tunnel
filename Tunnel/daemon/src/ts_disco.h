@@ -12,13 +12,19 @@
  *                padding (MTU probes)
  *   Pong         TxID (12) | the address the ping came from: IP (16, IPv4 v4-mapped) | port (2, BE)
  *   CallMeMaybe  the sender's endpoints, 18 bytes each like a Pong's address; over DERP only
+ *   Bind/Challenge/Answer  peer relay 3-way bind handshake: VNI (4, BE) | Generation (4, BE) |
+ *                RemoteKey (32) | Challenge (32)
+ *   CallMeMaybeVia  a UDP relay endpoint: ServerDisco (32) | ClientDisco[2] (64) | LamportID (8, BE) |
+ *                VNI (4, BE) | BindLifetime (8, BE ns) | SteadyStateLifetime (8, BE ns) | AddrPorts
+ *                (18 bytes each, at least one); over DERP only
+ *   AllocateRequest   ClientDisco[2] (64) | Generation (4, BE); over DERP only
+ *   AllocateResponse  Generation (4, BE) | a UDP relay endpoint, as CallMeMaybeVia; over DERP only
  *
  * Read as disco.Parse reads it: a Ping needs its TxID, and 32 bytes after it are its node key - all
  * zero means none, so a Ping with no key and 32 bytes of padding or more reads as one without a key
  * and 32 bytes less padding (the wire cannot tell them apart); a Pong needs all 30 bytes; a CallMeMaybe whose
  * body is empty, no multiple of 18 bytes or of another version is one with no endpoints. Every
- * other type - the peer relays' Bind..., Allocate..., CallMeMaybeVia, anything newer - comes back as
- * TS_DISCO_OTHER: the caller ignores it.
+ * other type comes back as TS_DISCO_OTHER: the caller ignores it.
  */
 
 #ifndef TS_DISCO_H
@@ -39,12 +45,47 @@
 #define TS_DISCO_PLAIN_MAX      1500    /* the most a message may be inside its box (a padded Ping) */
 #define TS_DISCO_FRAME_MAX      (TS_DISCO_HEADER_LEN + WG_BOX_TAG_LEN + TS_DISCO_PLAIN_MAX)
 
+#define TS_DISCO_RELAY_EPS_MAX  16      /* a relay endpoint's AddrPorts kept; the rest are left out */
+#define TS_DISCO_CHALLENGE_LEN  32
+
 typedef enum {
     TS_DISCO_OTHER = 0,
     TS_DISCO_PING = 1,
     TS_DISCO_PONG = 2,
-    TS_DISCO_CALL_ME_MAYBE = 3
+    TS_DISCO_CALL_ME_MAYBE = 3,
+    TS_DISCO_BIND_UDP_RELAY_ENDPOINT = 4,
+    TS_DISCO_BIND_UDP_RELAY_ENDPOINT_CHALLENGE = 5,
+    TS_DISCO_BIND_UDP_RELAY_ENDPOINT_ANSWER = 6,
+    TS_DISCO_CALL_ME_MAYBE_VIA = 7,
+    TS_DISCO_ALLOCATE_UDP_RELAY_ENDPOINT_REQUEST = 8,
+    TS_DISCO_ALLOCATE_UDP_RELAY_ENDPOINT_RESPONSE = 9
 } ts_disco_type;
+
+/* BindUDPRelayEndpointCommon: the three bind handshake messages carry the same fields. */
+typedef struct {
+    uint32_t vni;
+    uint32_t generation;                            /* nonzero on the wire */
+    uint8_t  remote_key[TS_DISCO_KEY_LEN];          /* the other client's disco public key */
+    uint8_t  challenge[TS_DISCO_CHALLENGE_LEN];     /* server -> client, echoed in Answer */
+} ts_disco_bind;
+
+/* UDPRelayEndpoint: an endpoint allocated on a peer relay server. */
+typedef struct {
+    uint8_t      server_disco[TS_DISCO_KEY_LEN];
+    uint8_t      client_disco[2][TS_DISCO_KEY_LEN]; /* sorted pair */
+    uint64_t     lamport_id;
+    uint32_t     vni;
+    uint64_t     bind_lifetime_ns;
+    uint64_t     steady_state_lifetime_ns;
+    wg_endpoint  addr[TS_DISCO_RELAY_EPS_MAX];
+    size_t       n_addr;
+} ts_disco_relay_endpoint;
+
+typedef struct {
+    uint8_t client_disco[2][TS_DISCO_KEY_LEN];      /* AllocateRequest */
+    uint32_t generation;                            /* both */
+    ts_disco_relay_endpoint endpoint;               /* AllocateResponse */
+} ts_disco_alloc;
 
 typedef struct {
     ts_disco_type type;
@@ -55,6 +96,9 @@ typedef struct {
     wg_endpoint   src;                              /* Pong: family 4 or 6 */
     wg_endpoint   eps[TS_DISCO_EPS_MAX];            /* CallMeMaybe */
     size_t        n_eps;
+    ts_disco_bind bind;                             /* Bind, Challenge, Answer */
+    ts_disco_relay_endpoint relay;                  /* CallMeMaybeVia */
+    ts_disco_alloc alloc;                           /* AllocateRequest, AllocateResponse */
 } ts_disco_msg;
 
 /* A datagram or DERP frame that is a disco message: the magic and room for the header. */
@@ -71,7 +115,7 @@ int ts_disco_shared(uint8_t shared[WG_BOX_KEY_LEN], const uint8_t their_pub[TS_D
  * `m` sealed into a frame from `our_pub` under `shared` and `nonce` (fresh random bytes each time:
  * a nonce must never repeat under one pair). Returns the frame's length, 0 when it does not fit in
  * `cap` or `m` cannot be written (more than TS_DISCO_EPS_MAX endpoints, an endpoint of no family,
- * padding beyond TS_DISCO_PLAIN_MAX, a type other than the three).
+ * padding beyond TS_DISCO_PLAIN_MAX, a type that cannot be sent).
  */
 size_t ts_disco_seal(uint8_t* out, size_t cap, const ts_disco_msg* m, const uint8_t our_pub[TS_DISCO_KEY_LEN],
                      const uint8_t shared[WG_BOX_KEY_LEN], const uint8_t nonce[WG_BOX_NONCE_LEN]);

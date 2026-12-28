@@ -23,9 +23,10 @@ Root-демон `bbtunneld`: владеет `/dev/tunN`, ставит маршр
 | `src/jsmn.h`, `src/ts_json.{h,c}`, `src/ts_netmap.{h,c}` | JSON строго как сканер Go; модель netmap как `mapSession`, маршруты, DERP-карта, домашний регион |
 | `src/ts_profile.{h,c}` | профиль Tailscale на диске: ключи, вход, кэши |
 | `src/ts_dns.{h,c}` | ответчик MagicDNS без ввода-вывода: IP/UDP-запрос из tun -> ответ из netmap или запрос наверх, ответ сверху -> пакет в tun (TAILSCALE.md §8a) |
-| `src/ts_disco.{h,c}` | сообщения disco без ввода-вывода: Ping, Pong, CallMeMaybe - рамка и NaCl box, разбор как `disco.Parse` (TAILSCALE.md §11a) |
+| `src/ts_disco.{h,c}` | сообщения disco без ввода-вывода: Ping, Pong, CallMeMaybe и peer relay (Bind/Challenge/Answer, CallMeMaybeVia, Allocate) - рамка и NaCl box, разбор как `disco.Parse` (TAILSCALE.md §11a) |
+| `src/ts_geneve.{h,c}` | заголовок Geneve (8 байт) для пакетов peer relay: протокол disco/WireGuard, VNI, бит control |
 | `src/ts_path.{h,c}` | прямой путь к одному узлу без ввода-вывода: кандидаты, пинги, лучший адрес, доверие, heartbeat - правила magicsock `endpoint.go` |
-| `src/bt_ts_control.{h,c}`, `src/bt_ts_relay.{h,c}`, `src/bt_tailscale.{h,c}` | клиент Tailscale в цикле демона: соединение с control, соединения DERP и замер домашнего региона, netmap -> пиры движка (TAILSCALE.md) |
+| `src/bt_ts_control.{h,c}`, `src/bt_ts_relay.{h,c}`, `src/bt_tailscale.{h,c}` | клиент Tailscale в цикле демона: соединение с control, соединения DERP и замер домашнего региона, netmap -> пиры движка (TAILSCALE.md); peer relay - клиент (Allocate/Bind/Ping через узел-ретранслятор) и сервер (UDP-порт из `relay_port=`) |
 | `src/bt_ctl.{h,c}` | сокет управления: клиенты, все команды §3, события, статистика раз в секунду |
 | `src/main.c` | `bbtunneld`: аргументы, журнал применённого, один экземпляр, always-on, цикл на `poll` |
 | `src/btctl.c` | клиент сокета в командной строке: e2e-тесты и отладка на телефоне по SSH |
@@ -207,6 +208,7 @@ host-маршруты к серверам плюс `SO_BINDTODEVICE`; `fib`, `bi
     исходящего адреса, `connect()` сразу отвечает «сеть недоступна» и ничего не шлёт, а ping (raw) идёт.
     Так было у Tailscale (2026-10-16, браузер телефона к NAS): маршруты ставились до адресов netmap.
     Теперь после, а первый адрес семейства переставляет маршруты этого семейства (`ts_routes_rebind`).
+- Tailscale, peer relay (`bt_tailscale.c`, `TAILSCALE.md` §11a): узлы с `tailscale.com/cap/relay-target` в PacketFilter - кандидаты в ретрансляторы; при отсутствии доверенного прямого пути клиент просит у них endpoint по DERP (`AllocateUDPRelayEndpointRequest`), делает 3-way Bind (`BindUDPRelayEndpoint`/Challenge/Answer) и держит путь через сервер (Geneve + VNI) как запасной после прямого. Сервер включается профилем `relay_port=PORT` (`profile.import`/`profile.update`): слушает UDP, отвечает на Allocate по DERP (право `tailscale.com/cap/relay`), связывает двух клиентов по VNI и пересылает пакеты; в Hostinfo - `PeerRelay:true`, в `status` - `relay_port`, в `tailscale.nodes` - `peer_relay=адрес:vni:N`. Тест без сети - `test/test_ts_peerrelay.c`.
 - Tailscale, путь к узлу через ретрансляторы (`bt_ts_send_peer`, как magicsock): его домашний, если открыт;
   иначе тот, через который он говорил последним, - только 30 с после его пакета (`VIA_FRESH_NS`); иначе
   соединиться с его домашним. Узел закрывает чужой ретранслятор через минуту после последней записи, а
