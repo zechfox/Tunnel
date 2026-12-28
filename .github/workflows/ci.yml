@@ -1,0 +1,155 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    name: Host tests (engine, daemon, client)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install host test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libssl-dev zlib1g-dev qtbase5-dev
+
+      - name: Engine tests (ASan + UBSan)
+        run: bash Tunnel/engine/build.sh host
+
+      - name: Daemon tests (ASan + UBSan)
+        run: bash Tunnel/daemon/build.sh host
+
+      - name: Client tests (Qt 5, ASan + UBSan)
+        run: bash Tunnel/client/test/build.sh
+
+  bb10-package:
+    name: BB10 production .bar
+    runs-on: ubuntu-24.04
+    needs: host-tests
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve pinned dependency revisions
+        id: pins
+        run: |
+          echo "openssl=$(git ls-tree HEAD deps/openssl | awk '{print $3}')" >> "$GITHUB_OUTPUT"
+
+      - name: Install BB10 build dependencies
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            ca-certificates curl zstd file unzip \
+            build-essential perl make \
+            libc6:i386 libstdc++6:i386 libgcc-s1:i386 zlib1g:i386
+
+      - name: Set up Java 21 (blackberry-nativepackager)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Restore BB10 toolchain cache
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: ~/bb10tool
+          key: bb10tool-v1-${{ runner.os }}-${{ steps.pins.outputs.openssl }}-${{ hashFiles('.github/scripts/setup-bb10-toolchain.sh') }}
+
+      - name: Verify restored toolchain
+        id: toolchain
+        run: |
+          if [ -f "$HOME/bb10tool/.complete" ]; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check out OpenSSL submodule
+        if: steps.toolchain.outputs.ready != 'true'
+        run: git submodule update --init --depth 1 deps/openssl
+
+      - name: Set up BB10 NDK, GCC 9.3 and static OpenSSL 3.5
+        if: steps.toolchain.outputs.ready != 'true'
+        run: |
+          # Keep the toolchain outside the repository (prebuild-checks scans the repo headers).
+          export BB10TOOL_DIR="$HOME/bb10tool"
+          bash .github/scripts/setup-bb10-toolchain.sh
+
+      - name: Build BB10 production package
+        env:
+          JDK_JAVA_OPTIONS: -Djava.security.manager=allow
+        run: |
+          TOOL="$HOME/bb10tool"
+          export QNX_HOST="$TOOL/bbndk/host_10_3_1_12/linux/x86"
+          export QNX_TARGET="$TOOL/bbndk/target_10_3_1_995/qnx6"
+          export NUMBER_OF_PROCESSORS="$(nproc)"
+
+          echo "== daemon / btctl cross build"
+          (cd Tunnel/daemon && TOOLCHAIN_ENV="$TOOL/env.sh" BB10_OPENSSL="$TOOL/bbnet-stage" bash build.sh cross)
+
+          DESC=Tunnel/BBTunnel/bar-descriptor.xml
+          VER="$(sed -n 's:.*<versionNumber>\([0-9.]*\)</versionNumber>.*:\1:p' "$DESC" | head -1)"
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            TAG_VER="${GITHUB_REF_NAME#v}"
+            if [ "$TAG_VER" != "$VER" ]; then
+              echo "::error::tag $GITHUB_REF_NAME does not match <versionNumber>$VER</versionNumber> in $DESC"
+              exit 1
+            fi
+          fi
+
+          # BB10 only treats an install as an update when buildId rises. Start above
+          # the author's local builds; build-bar bumps the value by one when packaging.
+          PRE_BUILD_ID=$((1000 + GITHUB_RUN_NUMBER - 1))
+          sed -i -E "s:<buildId>[0-9]+</buildId>:<buildId>${PRE_BUILD_ID}</buildId>:" "$DESC"
+
+          # The NDK's Qt 4 lupdate crashes on current distros, and a release must not
+          # rewrite the tracked .ts files anyway; lrelease still builds the shipped .qm.
+          printf '#!/bin/sh\nexit 0\n' > "$QNX_HOST/usr/bin/lupdate"
+          chmod +x "$QNX_HOST/usr/bin/lupdate"
+
+          export PATH="$QNX_HOST/usr/bin:$PATH"
+          cd Tunnel/BBTunnel
+          bash ../../bb-shared/tools/build-bar.sh -e production --clean .
+
+          cd "$GITHUB_WORKSPACE"
+          mkdir -p dist
+          cp Tunnel/BBTunnel/BBTunnel_*_prod.bar dist/
+          (cd dist && sha256sum ./*.bar > SHA256SUMS.txt)
+          ls -la dist
+
+      - name: Upload .bar artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Tunnel-BB10-${{ github.run_number }}
+          path: |
+            dist/*.bar
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" dist/*.bar dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "$tag" dist/*.bar dist/SHA256SUMS.txt \
+              --title "Tunnel $tag" --generate-notes
+          fi

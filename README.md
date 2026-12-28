@@ -1,6 +1,6 @@
 # Tunnel
 
-A VPN client for rooted BlackBerry 10 phones: WireGuard, AmneziaWG and Tailscale (with Taildrive folder sharing and Taildrop files), on an engine of its own. Current version: 1.3.0.
+A VPN client for rooted BlackBerry 10 phones: WireGuard, AmneziaWG and Tailscale (with Taildrive folder sharing and Taildrop files), on an engine of its own. Current version: 1.5.0.
 
 **Published as is. There is no support: issues and pull requests are closed on purpose. Take it, fork it, do
 whatever you want with it.**
@@ -48,6 +48,21 @@ built automatically. The default paths in the scripts are the author's: set `QNX
 `build-bar.sh`, `TOOLCHAIN_ENV`, `BB10_OPENSSL` and `BB10_NDK_TARGET` for `build.sh`.
 
 Running it needs a phone with root v4.
+
+## CI and releases
+
+GitHub Actions runs the host engine/daemon/client tests and builds the BB10 production `.bar` on every push and pull
+request (`.github/workflows/ci.yml`). The `.bar` and its `SHA256SUMS.txt` are uploaded as a workflow artifact.
+
+To publish a release, bump `<versionNumber>` in `Tunnel/BBTunnel/bar-descriptor.xml`, commit, then push a matching tag:
+
+    git tag v1.5.0
+    git push origin v1.5.0
+
+The workflow checks that the tag matches the descriptor version, builds with `build-bar.sh -e production`, and attaches
+the `.bar` and checksums to a GitHub Release. A manual `workflow_dispatch` run builds the artifact without releasing.
+The build downloads the pinned BB10 NDK and GCC 9.3 archives and builds static OpenSSL 3.5 from `deps/openssl`; the
+toolchain is cached between runs.
 
 ## License
 
