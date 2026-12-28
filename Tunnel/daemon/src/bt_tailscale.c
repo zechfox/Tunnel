@@ -4,6 +4,7 @@
 
 #include "bt_tailscale.h"
 #include "bt_log.h"
+#include "bt_taildrive.h"
 #include "bt_plat.h"
 #include "bt_ts_control.h"
 #include "bt_ts_relay.h"
@@ -93,6 +94,9 @@ struct bt_ts {
     int         req_register, req_map;
     int         checking;               /* req_register asks why control refused the map: no login */
     char        check_why[160];         /* ... that refusal, for when the answer explains nothing */
+
+    /* Taildrive (section 11f): shares, peer API and the local quad100 WebDAV view. */
+    bt_drive*   drive;
 
     /* The login by a link (TAILSCALE.md section 11b): in memory only, never on disk or in the log. */
     char        auth_url[TS_REG_URL_MAX + 1];   /* the link control gave; "" - none */
@@ -290,15 +294,16 @@ static void fn_netmap(const bt_ts* ts, ts_profile* p)
 
 static size_t hostinfo(const bt_ts* ts, char* out, size_t cap)
 {
-    char net[64] = "";
+    char net[64] = "", svc[256] = "";
     int n;
 
     if (ts->home > 0) snprintf(net, sizeof(net), ",\"NetInfo\":{\"PreferredDERP\":%lld}", (long long)ts->home);
+    if (ts->drive) bt_drive_hostinfo_services(ts->drive, svc, sizeof(svc));
     /* What microlink sends to the official server, which takes it: Linux as the OS family. */
     n = snprintf(out, cap,
                  "{\"OS\":\"linux\",\"OSVersion\":\"BlackBerry 10\",\"DeviceModel\":\"BlackBerry 10\","
-                 "\"Hostname\":\"%s\",\"GoArch\":\"arm\",\"App\":\"bbtunnel\"%s}",
-                 ts->prof.hostname[0] ? ts->prof.hostname : TS_HOSTNAME_DEFAULT, net);
+                 "\"Hostname\":\"%s\",\"GoArch\":\"arm\",\"App\":\"bbtunnel\"%s%s}",
+                 ts->prof.hostname[0] ? ts->prof.hostname : TS_HOSTNAME_DEFAULT, svc, net);
     return n > 0 && (size_t)n < cap ? (size_t)n : 0;
 }
 
@@ -311,7 +316,7 @@ static size_t hostinfo(const bt_ts* ts, char* out, size_t cap)
 static void send_register(bt_ts* ts, int check, uint64_t now)
 {
     static char follow[2 * TS_REG_URL_MAX + 32];
-    char hi[512], auth[2 * TS_AUTHKEY_MAX + 32] = "", old[96] = "", key[2 * TS_AUTHKEY_MAX + 8];
+    char hi[768], auth[2 * TS_AUTHKEY_MAX + 32] = "", old[96] = "", key[2 * TS_AUTHKEY_MAX + 8];
     int n;
 
     ts->req_register = 0;
@@ -461,7 +466,7 @@ static void endpoints_json(const bt_ts* ts, char* out, size_t cap)
  * endpoints: a stream takes neither since capver 68. */
 static int send_map(bt_ts* ts, int stream, uint64_t now)
 {
-    char hi[512], eps[64 * EPS_MAX + 64];   /* an IPv6 endpoint takes up to 56 with its quotes */
+    char hi[768], eps[64 * EPS_MAX + 64];   /* an IPv6 endpoint takes up to 56 with its quotes */
     int n;
 
     if (!hostinfo(ts, hi, sizeof(hi))) return 0;
@@ -1833,6 +1838,9 @@ static void netmap_applied(bt_ts* ts, const ts_netmap_result* res, uint64_t now)
     }
     if (ch & (TS_NM_CHANGED_SELF | TS_NM_CHANGED_DOMAIN | TS_NM_CHANGED_RESET)) cache_netmap(ts);
     if (ch & (TS_NM_CHANGED_DNS | TS_NM_CHANGED_SELF | TS_NM_CHANGED_RESET)) dns_refresh(ts);
+    if (ch & TS_NM_CHANGED_FILTER) BT_D("%s: packet filter changed (taildrive caps now %d/%d)", ts->tag,
+                                        ts_netmap_self_drive_share(&ts->nm) ? 1 : 0,
+                                        ts_netmap_self_drive_access(&ts->nm) ? 1 : 0);
 }
 
 /* One message of the map stream: parsed, applied; a refused one ends the session, as in Go. */
@@ -2050,6 +2058,12 @@ static size_t on_resolvers(void* ctx, bt_addr* out, size_t cap)
     return ts->hooks.resolvers ? ts->hooks.resolvers(ts->hooks.ctx, out, cap) : bt_dns_system(out, cap);
 }
 
+static void drive_to_tun(void* ctx, const uint8_t* pkt, size_t len)
+{
+    bt_ts* ts = (bt_ts*)ctx;
+    if (ts->hooks.to_tun) ts->hooks.to_tun(ts->hooks.ctx, pkt, len);
+}
+
 /* --------------------------------------------------------------------- start and stop */
 
 /* The addresses the last netmap gave: on the tun at once, before control answers. */
@@ -2159,6 +2173,19 @@ bt_ts* bt_ts_start(const char* id, bt_store* store, wg_device* dev, const bt_ts_
         return NULL;
     }
 
+    {
+        bt_drive_io_hooks dio;
+        memset(&dio, 0, sizeof(dio));
+        dio.ctx = ts;
+        dio.to_tun = drive_to_tun;
+        ts->drive = bt_drive_new(store, id, ts->tag, &dio);
+        if (!ts->drive) {
+            snprintf(err, errlen, "out of memory (taildrive)");
+            bt_ts_stop(ts);
+            return NULL;
+        }
+        bt_drive_set_netmap(ts->drive, &ts->nm);
+    }
     cached_addresses(ts);
     bt_tsc_connect(ts->ctl, now);
     BT_I("%s: %s, node %.16s..., %s", ts->tag, ts->prof.control, ts->nodekey + 8,
@@ -2177,6 +2204,10 @@ void bt_ts_stop(bt_ts* ts)
     if (ts->udp >= 0) close(ts->udp);
     if (ts->udp6 >= 0) close(ts->udp6);
     for (i = 0; i < PEERS_MAX; i++) peer_drop(ts, i);
+    if (ts->drive) {
+        bt_drive_free(ts->drive);
+        ts->drive = NULL;
+    }
     bt_tsc_free(ts->ctl);
     bt_relays_free(ts->relays);
     free(ts->pool);                     /* the table is empty: every peer left it */
@@ -2311,12 +2342,14 @@ int bt_ts_pollfds(bt_ts* ts, struct pollfd* out, int cap)
         out[n].revents = 0;
         n++;
     }
+    if (ts->drive && n < cap) n += bt_drive_pollfds(ts->drive, out + n, cap - n);
     return n;
 }
 
 int bt_ts_owns(const bt_ts* ts, int fd)
 {
     return bt_tsc_owns(ts->ctl, fd) || bt_relays_owns(ts->relays, fd) ||
+           (ts->drive && bt_drive_owns(ts->drive, fd)) ||
            (fd >= 0 && (fd == ts->dns_fd[0] || fd == ts->dns_fd[1] || fd == ts->udp || fd == ts->udp6));
 }
 
@@ -2326,6 +2359,7 @@ void bt_ts_io(bt_ts* ts, const struct pollfd* pfd)
     if (pfd->fd >= 0 && (pfd->fd == ts->udp || pfd->fd == ts->udp6)) udp_receive(ts, pfd->fd);
     else if (pfd->fd >= 0 && (pfd->fd == ts->dns_fd[0] || pfd->fd == ts->dns_fd[1])) dns_receive(ts, pfd->fd);
     else if (bt_tsc_owns(ts->ctl, pfd->fd)) bt_tsc_io(ts->ctl, pfd, now);
+    else if (ts->drive && bt_drive_owns(ts->drive, pfd->fd)) bt_drive_io(ts->drive, pfd, now);
     else bt_relays_io(ts->relays, pfd, now);
 }
 
@@ -2379,6 +2413,10 @@ uint64_t bt_ts_tick(bt_ts* ts, uint64_t now)
     if (d < next) next = d;
     d = stun_step(ts, now);
     if (d < next) next = d;
+    if (ts->drive) {
+        d = bt_drive_tick(ts->drive, now);
+        if (d < next) next = d;
+    }
     return next;
 }
 
@@ -2402,6 +2440,7 @@ void bt_ts_net_changed(bt_ts* ts, uint64_t now)
     ts_stun_forget(&ts->stun6);
     eps_refresh(ts);
     eps_compose(ts, now);
+    if (ts->drive) bt_drive_net_changed(ts->drive, now);
 }
 
 void bt_ts_net_event(bt_ts* ts, uint64_t now)
@@ -2413,6 +2452,7 @@ void bt_ts_net_event(bt_ts* ts, uint64_t now)
     ts_stun_forget(&ts->stun6);
     eps_compose(ts, now);
     paths_reset(ts);
+    if (ts->drive) bt_drive_net_event(ts->drive, now);
 }
 
 /* --------------------------------------------------------------------- for the tunnel and clients */
@@ -2490,6 +2530,7 @@ void bt_ts_describe(const bt_ts* ts, bt_writer* w)
         if (ts->peers[i]) active++;
     bt_put_u64(w, "nodes", ts_netmap_count(&ts->nm));
     bt_put_u64(w, "nodes_active", (uint64_t)active);
+    if (ts->drive) bt_drive_describe(ts->drive, w);
     bt_put_u64(w, "relay_in", st.packets_in);
     bt_put_u64(w, "relay_out", st.packets_out);
     bt_put_u64(w, "relay_dropped", st.dropped);
@@ -2535,4 +2576,31 @@ void bt_ts_node_put(const bt_ts* ts, size_t i, bt_writer* w)
             bt_put(w, "direct", at);
         }
     }
+}
+
+void bt_ts_drive_reload(bt_ts* ts)
+{
+    if (ts && ts->drive) bt_drive_reload(ts->drive);
+}
+
+int bt_ts_quad100(bt_ts* ts, const uint8_t* pkt, size_t len, uint64_t now)
+{
+    if (!ts || !ts->drive) return 0;
+    return bt_drive_quad100(ts->drive, pkt, len, now);
+}
+
+void bt_ts_drive_describe(const bt_ts* ts, bt_writer* w)
+{
+    if (ts && ts->drive) bt_drive_describe(ts->drive, w);
+}
+
+size_t bt_ts_drive_peer_count(const bt_ts* ts)
+{
+    if (!ts || !ts->drive) return 0;
+    return bt_drive_peer_count(ts->drive);
+}
+
+void bt_ts_drive_peer_put(const bt_ts* ts, size_t i, bt_writer* w)
+{
+    if (ts && ts->drive) bt_drive_peer_put(ts->drive, i, w);
 }

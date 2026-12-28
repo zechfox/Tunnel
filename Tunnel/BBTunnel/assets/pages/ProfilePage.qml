@@ -32,6 +32,9 @@ Page {
     property int statsCount: 0
     // A share armed: onArmed triggers it once.
     property bool sharePending: false
+    // Mirrors of the Taildrive add-share fields (TextField.text is not live while typing, KB 1.18).
+    property string driveNameText: ""
+    property string drivePathText: ""
 
     signal replaceRequested(string profileId)
     signal reloginRequested(string profileId)
@@ -47,6 +50,7 @@ Page {
                 page.profile.tailnetChanged.connect(page.loadNodes);
                 page.profile.statsChanged.connect(page.onStats);
                 page.loadNodes();
+                page.loadDrive();
             }
         }
     }
@@ -70,10 +74,35 @@ Page {
         }
     }
 
+    // The tailnet's DNS domain, from our node's FQDN (the top folder of the local WebDAV view).
+    function webdavDomain() {
+        if (page.profile === null || ! page.profile.detailsLoaded) {
+            return "";
+        }
+        var n = page.profile.details.node_name;
+        var dot = n.indexOf(".");
+        if (dot < 0) {
+            return "";
+        }
+        var d = n.substring(dot + 1);
+        while (d.length > 0 && d.charAt(d.length - 1) === ".") {
+            d = d.substring(0, d.length - 1);
+        }
+        return d;
+    }
+
+    function loadDrive() {
+        if (page.profile !== null && page.profile.tailscale && page.profile.active && daemon.connected) {
+            profiles.loadDrive(page.profileId);
+            profiles.loadDrivePeers(page.profileId);
+        }
+    }
+
     function onStats() {
         page.statsCount = page.statsCount + 1;
         if (page.statsCount % 5 === 0) {
             page.loadNodes();
+            page.loadDrive();
         }
     }
 
@@ -577,6 +606,142 @@ Page {
                                     }
                                 }
                             ]
+                        }
+                    }
+                }
+            }
+
+            // ---- Taildrive: shared folders and the tailnet's shares (TAILSCALE.md section 11f) ------
+            Header {
+                visible: page.profile !== null && page.profile.tailscale && page.profile.active
+                title: qsTr("Taildrive") + Retranslate.onLocaleOrLanguageChanged
+                subtitle: page.profile !== null && page.profile.tailscale && page.profile.driveAccess
+                        ? qsTr("WebDAV at http://100.100.100.100:8080/") + Retranslate.onLocaleOrLanguageChanged
+                        : ""
+            }
+
+            Container {
+                visible: page.profile !== null && page.profile.tailscale && page.profile.active
+                horizontalAlignment: HorizontalAlignment.Fill
+                topPadding: ui.du(1)
+                leftPadding: ui.du(dimens.pad)
+                rightPadding: ui.du(dimens.pad)
+                bottomPadding: ui.du(1)
+
+                Label {
+                    text: (page.profile !== null && page.profile.driveShare
+                            ? qsTr("Sharing is allowed by the tailnet.")
+                            : qsTr("Sharing needs the drive:share node attribute in the tailnet's ACLs.")) + Retranslate.onLocaleOrLanguageChanged
+                    textStyle.color: ui.palette.secondaryTextOnPlain
+                    multiline: true
+                }
+                Label {
+                    topMargin: ui.du(1)
+                    text: (page.profile !== null && page.profile.driveAccess
+                            ? qsTr("Remote shares open at http://100.100.100.100:8080/")
+                            : qsTr("Access needs the drive:access node attribute.")) + Retranslate.onLocaleOrLanguageChanged
+                    textStyle.color: ui.palette.secondaryTextOnPlain
+                    multiline: true
+                }
+
+                // Shared folders on this phone.
+                Repeater {
+                    model: page.profile !== null ? page.profile.driveShares : []
+                    Container {
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        topMargin: ui.du(1)
+                        layout: StackLayout {
+                            orientation: LayoutOrientation.LeftToRight
+                        }
+                        Container {
+                            verticalAlignment: VerticalAlignment.Center
+                            layoutProperties: StackLayoutProperties {
+                                spaceQuota: 1
+                            }
+                            Label {
+                                text: modelData.name
+                                bottomMargin: 0
+                            }
+                            Label {
+                                topMargin: 0
+                                text: modelData.path
+                                textStyle.base: SystemDefaults.TextStyles.SubtitleText
+                                textStyle.color: ui.palette.secondaryTextOnPlain
+                            }
+                        }
+                        Button {
+                            text: qsTr("Remove") + Retranslate.onLocaleOrLanguageChanged
+                            onClicked: profiles.removeDriveShare(page.profileId, modelData.name)
+                        }
+                    }
+                }
+
+                // Add a share: name and the folder's path on the phone.
+                Container {
+                    topMargin: ui.du(1)
+                    horizontalAlignment: HorizontalAlignment.Fill
+                    layout: StackLayout {
+                        orientation: LayoutOrientation.TopToBottom
+                    }
+                    TextField {
+                        id: driveShareName
+                        hintText: qsTr("Share name (a-z, 0-9, _)") + Retranslate.onLocaleOrLanguageChanged
+                        onTextChanging: page.driveNameText = text
+                        onTextChanged: page.driveNameText = text
+                    }
+                    TextField {
+                        id: driveSharePath
+                        hintText: qsTr("Folder path, e.g. /accounts/1000/shared/documents") + Retranslate.onLocaleOrLanguageChanged
+                        onTextChanging: page.drivePathText = text
+                        onTextChanged: page.drivePathText = text
+                    }
+                    Button {
+                        text: qsTr("Add a share") + Retranslate.onLocaleOrLanguageChanged
+                        enabled: page.driveNameText.trim() !== "" && page.drivePathText.trim() !== ""
+                        onClicked: {
+                            profiles.addDriveShare(page.profileId, page.driveNameText.trim(), page.drivePathText.trim());
+                            page.driveNameText = "";
+                            page.drivePathText = "";
+                            driveShareName.text = "";
+                            driveSharePath.text = "";
+                        }
+                    }
+                }
+
+                // Other devices' shares, tap copies the WebDAV address.
+                Repeater {
+                    model: page.profile !== null ? page.profile.drivePeers : []
+                    Container {
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        topMargin: ui.du(1)
+                        layout: StackLayout {
+                            orientation: LayoutOrientation.LeftToRight
+                        }
+                        Container {
+                            verticalAlignment: VerticalAlignment.Center
+                            layoutProperties: StackLayoutProperties {
+                                spaceQuota: 1
+                            }
+                            Label {
+                                text: modelData.name
+                                bottomMargin: 0
+                            }
+                            Label {
+                                topMargin: 0
+                                text: modelData.address + ":" + modelData.port
+                                textStyle.base: SystemDefaults.TextStyles.SubtitleText
+                                textStyle.color: ui.palette.secondaryTextOnPlain
+                            }
+                        }
+                        Button {
+                            text: qsTr("Copy the WebDAV address") + Retranslate.onLocaleOrLanguageChanged
+                            onClicked: {
+                                var url = "http://100.100.100.100:8080/" + page.webdavDomain() + "/" + modelData.name + "/";
+                                if (clipboard.copy(url)) {
+                                    copiedToast.body = qsTr("The WebDAV address is copied");
+                                    copiedToast.show();
+                                }
+                            }
                         }
                     }
                 }

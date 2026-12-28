@@ -1474,6 +1474,8 @@ static void read_tun(bt_tunnel* t, uint64_t now)
         wg_drop_reason why = WG_DROP_NONE;
         ssize_t n = bt_tun_read(t->tun_fd, pkt, sizeof(pkt));
         if (n <= 0) break;
+        /* Tailscale: local Taildrive WebDAV to 100.100.100.100:8080 is terminated here */
+        if (t->ts && bt_ts_quad100(t->ts, pkt, (size_t)n, now)) continue;
         /* Tailscale: a query to MagicDNS's resolver is answered here, it goes to no peer */
         if (t->ts && bt_ts_dns(t->ts, pkt, (size_t)n, now)) continue;
         /* Tailscale: no peer for it yet - the node that owns the destination becomes one. */

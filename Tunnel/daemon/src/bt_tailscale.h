@@ -33,6 +33,7 @@
 #define BT_TS_MTU           1280        /* Tailscale's own */
 
 typedef struct bt_ts bt_ts;
+struct bt_drive;
 
 typedef struct {
     void* ctx;
@@ -125,5 +126,13 @@ void bt_ts_describe(const bt_ts* ts, bt_writer* w);
  * its name, addresses, online, expired, whether it is a peer with a session, its traffic. */
 size_t bt_ts_node_count(const bt_ts* ts);
 void   bt_ts_node_put(const bt_ts* ts, size_t i, bt_writer* w);
+
+/* Taildrive (section 11f): shares changed on disk, a local packet to 100.100.100.100:8080, and
+ * the peers whose shares are reachable for the screens. */
+void   bt_ts_drive_reload(bt_ts* ts);
+int    bt_ts_quad100(bt_ts* ts, const uint8_t* pkt, size_t len, uint64_t now);
+void   bt_ts_drive_describe(const bt_ts* ts, bt_writer* w);
+size_t bt_ts_drive_peer_count(const bt_ts* ts);
+void   bt_ts_drive_peer_put(const bt_ts* ts, size_t i, bt_writer* w);
 
 #endif /* BT_TAILSCALE_H */

@@ -638,6 +638,56 @@ README) - значит, по адресу телефона в tailnet (100.114.0
 доступ ограничивают ключи sshd и ACL tailnet. Если нужен вход именно «по аккаунту Tailscale» - обсудим
 отдельно: какой пользователь, какая оболочка, какие права.
 
+## 11f. Taildrive - файлы по tailnet - сделан (демон 1.2.0)
+
+Цель: отдать папки телефона другим узлам tailnet по WebDAV (`drive:share` у узла) и открывать папки
+других узлов в локальном WebDAV на `http://100.100.100.100:8080/` (и `[fd7a:115c:a1e0::53]:8080`,
+`drive:access`), как в официальном клиенте. На BB10 это даёт ПК доступ к папкам телефона через
+Taildrive и браузеру/файловому менеджеру - папки узлов.
+
+**Как у Tailscale (эталон 1.102.5, `ipn/ipnlocal/peerapi_drive.go`, `drive/`, `tailcfg`):**
+- **Атрибуты узла**: `Node.CapMap` нашего узла с `drive:share` включает сервер, `drive:access` - доступ
+  к чужим папкам (старое `Capabilities` тоже читается). У чужих узлов - `Hostinfo.Services`
+  (`peerapi4`/`peerapi6`, порт) и `PacketFilter`: `tailscale.com/cap/drive-sharer` разрешает узлу
+  показывать папки нам, `tailscale.com/cap/drive` (`{"shares":["*"],"access":"rw"}`) - какие папки и
+  как (ro/rw) он может читать у нас. `PacketFilter`/`PacketFilters` разбираются как `mapSession`
+  (именованные куски, `"*": null` очищает) - только правила с этими возможностями; `ts_netmap` отвечает
+  на вопросы `ts_netmap_self_drive_*`, `ts_netmap_peer_has_sharer`, `ts_netmap_peer_has_drive`,
+  `ts_netmap_drive_perm`.
+- **Peer API**: один слушающий сокет на туннель (IPv4 и IPv6, случайный порт, как запасной путь
+  `tailscaled`), порт уходит в `Hostinfo.Services` (`peerapi4`/`peerapi6`) в register/map. Запросы из
+  tun приходят обычным TCP на адрес узла; источник обязан быть узлом netmap (не unsigned), `Host` -
+  `peer` или наш адрес. `/v0/drive/` - корень расшаренных папок, `/v0/drive/<имя>/...` - WebDAV
+  (OPTIONS, PROPFIND Depth 0/1, GET, HEAD, PUT, DELETE, MKCOL, COPY, MOVE, PROPPATCH, LOCK, UNLOCK).
+  Тела ответов и файлы идут потоком, PUT - во временный файл рядом с целью и переименовывается в конце.
+  Имя папки нормализуется как у Tailscale (`a-z`, `0-9`, `_`, пробел, скобки), путь - `realpath`
+  существующего каталога; пути внутри папки - без `..` и без перехода по символическим ссылкам.
+  Права - из фильтра: без `drive` у источника 403, чужая/неразрешённая папка 404, запись при `ro` 403.
+- **Локальный WebDAV на 100.100.100.100:8080**: пакеты к `quad100:8080` из tun (TCP) демон
+  забирает сам (как MagicDNS забирает UDP 53; адреса 100.100.100.100 на интерфейсе нет) и держит
+  минимальный TCP-конечный автомат (SYN/ACK, окно, повторы, FIN); HTTP/1.1 внутри приходит в тот же
+  код. Дерево: `/` -> `/<domain>/` -> `/<domain>/<узел>/` (узел - `DisplayName` из netmap, только
+  online, с `PeerAPI` и правом `drive-sharer`), дальше запросы проксируются в
+  `http://<узел>:<порт>/v0/drive/...` (через tun, сокет-клиент идёт по маршрутам); hrefs в
+  PROPFIND-ответах переписываются на локальный префикс, chunked-ответы разбираются. Виртуальные
+  каталоги (`/`, `/<domain>/`, `/<domain>/<узел>/`) отвечают PROPFIND/GET/OPTIONS сами.
+- **Хранение**: список папок - в каталоге состояния рядом с профилем (`drive_<id>`, имя из букв a-p
+  по hex id: `bt_store` пускает в именах файлов только `a-z_`), по файлу на Tailscale-профиль;
+  `profile.delete` его убирает. Протокол: `tailscale.drive.get/add/remove/peers` (DAEMON §3), статус
+  туннеля - `drive_share`, `drive_access`, `drive_port`, `drive_shares`, `drive_peers`.
+- **Приложение**: в Tailscale-профиле секция Taildrive - список своих папок с «Убрать», добавление
+  (имя и путь), адрес локального WebDAV и узлы с доступными папками (копирует адрес WebDAV).
+- **Ограничения**: тела запросов chunked не принимаются (501; обычные WebDAV-клиенты шлют
+  Content-Length), PROPPATCH/LOCK не сохраняют свойства/блокировки (отвечают успешно), Range не
+  поддерживается; NFC/NFD-имена сравниваются по разложенному ключу для Latin-1 и японских кана
+  (полной таблицы Unicode нет). Всё это - поверх того же `bt_taildrive.c` (`bt_drive.c` без I/O не
+  выделялся).
+
+**Проверка**: `daemon/test/test_taildrive.c` - имена и файл папок, разбор netmap (CapMap, Services,
+PacketFilter/PacketFilters, атомарный отказ), настоящий HTTP/WebDAV через loopback-сокет к peer API
+(PROPFIND/GET/HEAD/PUT/MKCOL/COPY/MOVE/DELETE, обход путей и ссылок, ro/403) и синтетический TCP-клиент
+к `quad100:8080` (SYN-ACK и разбор ответа 207). Сборка host/cross - `daemon/build.sh`.
+
 ## 12. microlink: что берём
 
 Склонирован в `refs/microlink` (@216da330, только для чтения, как amneziawg-go). Лицензии: всё нужное - MIT

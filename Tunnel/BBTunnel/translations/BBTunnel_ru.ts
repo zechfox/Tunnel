@@ -1298,6 +1298,54 @@
         <translation>Ссылка для входа и её QR-код - на странице профиля в Tunnel.</translation>
     </message>
     <message>
+        <source>Taildrive</source>
+        <translation>Taildrive</translation>
+    </message>
+    <message>
+        <source>WebDAV at http://100.100.100.100:8080/</source>
+        <translation>WebDAV: http://100.100.100.100:8080/</translation>
+    </message>
+    <message>
+        <source>Sharing is allowed by the tailnet.</source>
+        <translation>Раздача папок разрешена в сети.</translation>
+    </message>
+    <message>
+        <source>Sharing needs the drive:share node attribute in the tailnet&apos;s ACLs.</source>
+        <translation>Для раздачи нужен атрибут узла drive:share в ACL сети.</translation>
+    </message>
+    <message>
+        <source>Remote shares open at http://100.100.100.100:8080/</source>
+        <translation>Чужие папки открываются по http://100.100.100.100:8080/</translation>
+    </message>
+    <message>
+        <source>Access needs the drive:access node attribute.</source>
+        <translation>Для доступа нужен атрибут узла drive:access.</translation>
+    </message>
+    <message>
+        <source>Remove</source>
+        <translation>Убрать</translation>
+    </message>
+    <message>
+        <source>Share name (a-z, 0-9, _)</source>
+        <translation>Имя папки (a-z, 0-9, _)</translation>
+    </message>
+    <message>
+        <source>Folder path, e.g. /accounts/1000/shared/documents</source>
+        <translation>Путь к папке, например /accounts/1000/shared/documents</translation>
+    </message>
+    <message>
+        <source>Add a share</source>
+        <translation>Добавить папку</translation>
+    </message>
+    <message>
+        <source>Copy the WebDAV address</source>
+        <translation>Копировать адрес WebDAV</translation>
+    </message>
+    <message>
+        <source>The WebDAV address is copied</source>
+        <translation>Адрес WebDAV скопирован</translation>
+    </message>
+    <message>
         <source>Log in: %1</source>
         <translation>Войдите: %1</translation>
     </message>

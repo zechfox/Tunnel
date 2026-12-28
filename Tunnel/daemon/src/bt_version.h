@@ -7,6 +7,6 @@
 #ifndef BT_VERSION_H
 #define BT_VERSION_H
 
-#define BT_VERSION      "1.1.0"
+#define BT_VERSION      "1.2.0"
 
 #endif /* BT_VERSION_H */

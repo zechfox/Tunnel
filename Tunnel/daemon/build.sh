@@ -23,7 +23,7 @@ MODE="${1:-host}"
 # The core the unit tests link - the sans-IO modules and the TLS client (libssl: Tailscale) - then
 # the daemon adds the Tailscale side, the tunnels, the control socket, main and a platform backend;
 # btctl needs only the protocol.
-CORE=(bt_proto bt_store bt_log bt_resolve bt_tls ts_derp ts_profile ts_http1 ts_h2 ts_json ts_netmap ts_noise ts_dns ts_disco ts_path ts_stun)
+CORE=(bt_proto bt_store bt_log bt_resolve bt_tls ts_derp ts_profile ts_http1 ts_h2 ts_json ts_netmap ts_noise ts_dns ts_disco ts_path ts_stun bt_taildrive)
 SRCS=("${CORE[@]/#/$DAEMON/src/}")
 SRCS=("${SRCS[@]/%/.c}" "$ENGINE"/src/*.c)
 DAEMON_SRCS=("${SRCS[@]}" "$DAEMON/src/bt_ts_relay.c" "$DAEMON/src/bt_ts_control.c" "$DAEMON/src/bt_tailscale.c"

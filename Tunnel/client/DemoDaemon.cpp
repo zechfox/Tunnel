@@ -84,6 +84,7 @@ DemoDaemon::DemoDaemon(DaemonClient* client) :
     tailnet.publicKey = s("nodekey:5d9c7e1f0a3b2c4d6e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d");
     tailnet.state = s("down");
     m_tunnels.append(tailnet);
+    m_driveShares.append(qMakePair(s("docs"), s("/accounts/1000/shared/documents")));
 }
 
 void DemoDaemon::start()
@@ -179,6 +180,11 @@ QVariantMap DemoDaemon::describe(const Tunnel& t) const
         m.insert(s("relay_up"), s(t.relayUp ? "1" : "0"));
         m.insert(s("nodes"), s("4"));
         m.insert(s("nodes_active"), s(t.state == QLatin1String("up") ? "1" : "0"));
+        m.insert(s("drive_share"), s("1"));
+        m.insert(s("drive_access"), s("1"));
+        m.insert(s("drive_port"), s("41641"));
+        m.insert(s("drive_shares"), QString::number(m_driveShares.size()));
+        m.insert(s("drive_peers"), s("1"));
         if (t.reason == QLatin1String("browser")) {
             m.insert(s("auth_url"), s("https://login.tailscale.com/a/1f2e3d4c5b6a7980"));
         }
@@ -345,6 +351,92 @@ void DemoDaemon::request(int id, const QString& cmd, const QVariantMap& args)
             return;
         }
         nodes(id, *t);
+    } else if (cmd == QLatin1String("tailscale.drive.get")) {
+        Tunnel* t = find(profile);
+        if (t == 0 || t->type != QLatin1String("tailscale")) {
+            reply(id, cmd, QVariantMap(), 1, s("not a Tailscale profile"));
+            return;
+        }
+        for (int i = 0; i < m_driveShares.size(); ++i) {
+            QVariantMap item;
+            item.insert(s("id"), QString::number(id));
+            item.insert(s("profile"), profile);
+            item.insert(s("name"), m_driveShares.at(i).first);
+            item.insert(s("path"), m_driveShares.at(i).second);
+            push(s("item"), s("share"), item);
+        }
+        QVariantMap m;
+        m.insert(s("profile"), profile);
+        m.insert(s("count"), QString::number(m_driveShares.size()));
+        m.insert(s("drive_share"), s(t->state != QLatin1String("down") ? "1" : "0"));
+        m.insert(s("drive_access"), s(t->state != QLatin1String("down") ? "1" : "0"));
+        if (t->state != QLatin1String("down")) {
+            m.insert(s("drive_port"), s("41641"));
+        }
+        reply(id, cmd, m);
+    } else if (cmd == QLatin1String("tailscale.drive.add")) {
+        const QString name = args.value(s("name")).toString().trimmed().toLower();
+        const QString path = args.value(s("path")).toString();
+        if (name.isEmpty() || path.isEmpty()) {
+            reply(id, cmd, QVariantMap(), 1, s("name= and path= are required"));
+            return;
+        }
+        bool found = false;
+        for (int i = 0; i < m_driveShares.size(); ++i) {
+            if (m_driveShares.at(i).first == name) {
+                m_driveShares[i].second = path;
+                found = true;
+            }
+        }
+        if (!found) {
+            m_driveShares.append(qMakePair(name, path));
+        }
+        QVariantMap m;
+        m.insert(s("profile"), profile);
+        m.insert(s("name"), name);
+        reply(id, cmd, m);
+        profileEvent(profile, s("updated"));
+    } else if (cmd == QLatin1String("tailscale.drive.remove")) {
+        const QString name = args.value(s("name")).toString().trimmed().toLower();
+        bool found = false;
+        for (int i = 0; i < m_driveShares.size(); ++i) {
+            if (m_driveShares.at(i).first == name) {
+                m_driveShares.removeAt(i);
+                found = true;
+                break;
+            }
+        }
+        if (!found) {
+            reply(id, cmd, QVariantMap(), 3, s("no such share"));
+            return;
+        }
+        QVariantMap m;
+        m.insert(s("profile"), profile);
+        m.insert(s("name"), name);
+        reply(id, cmd, m);
+        profileEvent(profile, s("updated"));
+    } else if (cmd == QLatin1String("tailscale.drive.peers")) {
+        Tunnel* t = find(profile);
+        if (t == 0 || t->type != QLatin1String("tailscale")) {
+            reply(id, cmd, QVariantMap(), 1, s("not a Tailscale profile"));
+            return;
+        }
+        if (t->state == QLatin1String("down") || t->state == QLatin1String("error")) {
+            reply(id, cmd, QVariantMap(), 5, s("the tunnel is not up: no tailnet"));
+            return;
+        }
+        QVariantMap item;
+        item.insert(s("id"), QString::number(id));
+        item.insert(s("profile"), profile);
+        item.insert(s("name"), s("nas"));
+        item.insert(s("address"), s("100.101.102.2"));
+        item.insert(s("port"), s("41641"));
+        item.insert(s("url"), s("http://100.100.100.100:8080/"));
+        push(s("item"), s("peer"), item);
+        QVariantMap m;
+        m.insert(s("profile"), profile);
+        m.insert(s("count"), s("1"));
+        reply(id, cmd, m);
     } else if ((cmd == QLatin1String("profile.import") && args.value(s("type")).toString() == QLatin1String("tailscale"))
             || (cmd == QLatin1String("profile.update") && (args.contains(s("authkey")) || args.contains(s("login"))))) {
         // Tailscale: any key of the admin console's form, or login=link; the login itself would happen

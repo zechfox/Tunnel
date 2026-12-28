@@ -5,6 +5,7 @@
 
 #include "ts_netmap.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #define SLOT_NONE       0xffffu
@@ -34,6 +35,9 @@ enum { PLAN_NONE = 0, PLAN_LISTED, PLAN_DONE, PLAN_UPSERT, PLAN_PATCH, PLAN_SKIP
 
 /* The flags patchifyPeer compares (any difference: the whole node is replaced). */
 #define FLAGS_COMPARED  (TS_NODE_EXPIRED | TS_NODE_AUTHORIZED | TS_NODE_UNSIGNED | TS_NODE_WG_ONLY)
+
+static int pfx_contains(const wg_prefix* p, int family, const uint8_t* addr);
+static int pfx_same_net(const wg_prefix* a, const wg_prefix* b);
 
 static int refuse(ts_netmap_result* res, ts_netmap_err e, const ts_json* d, int t)
 {
@@ -538,7 +542,7 @@ enum {
     NF_ID, NF_STABLEID, NF_NAME, NF_USER, NF_SHARER, NF_KEY, NF_KEYEXPIRY, NF_MACHINE, NF_DISCOKEY,
     NF_ADDRESSES, NF_ALLOWEDIPS, NF_DERP, NF_HOMEDERP, NF_HOSTINFO, NF_CREATED, NF_TAGS,
     NF_PRIMARYROUTES, NF_LASTSEEN, NF_ONLINE, NF_AUTHORIZED, NF_UNSIGNED, NF_EXPIRED, NF_MASQ4,
-    NF_MASQ6, NF_WGONLY, NF_JAILED, NF_EXITDNS, NF_COUNT
+    NF_MASQ6, NF_WGONLY, NF_JAILED, NF_EXITDNS, NF_CAPMAP, NF_CAPABILITIES, NF_COUNT
 };
 
 static const char* const node_fields[NF_COUNT] = {
@@ -546,7 +550,7 @@ static const char* const node_fields[NF_COUNT] = {
     "Addresses", "AllowedIPs", "DERP", "HomeDERP", "Hostinfo", "Created", "Tags",
     "PrimaryRoutes", "LastSeen", "Online", "MachineAuthorized", "UnsignedPeerAPIOnly", "Expired",
     "SelfNodeV4MasqAddrForThisPeer", "SelfNodeV6MasqAddrForThisPeer", "IsWireGuardOnly", "IsJailed",
-    "ExitNodeDNSResolvers"
+    "ExitNodeDNSResolvers", "CapMap", "Capabilities"
 };
 
 /* Reads a prefix array into out[0 .. cap), counting all of them in *count. */
@@ -563,6 +567,96 @@ static int get_prefixes(const ts_json* d, int v, wg_prefix* out, size_t cap, siz
         if (!get_prefix(d, e, &p, res)) return 0;
         if (*count < cap) out[*count] = p;
         (*count)++;
+    }
+    return 1;
+}
+
+/* Hostinfo.Services: peerapi4/peerapi6 ports (Taildrive, docs/TAILSCALE.md section 11f). */
+static int services_read(const ts_json* d, int t, ts_node_in* in, ts_netmap_result* res)
+{
+    static const char* const svc_fields[2] = { "Proto", "Port" };
+    int e, k;
+
+    if (ts_json_is_null(d, t)) return 1;
+    if (ts_json_type_of(d, t) != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, t);
+    for (e = ts_json_first(d, t); e >= 0; e = ts_json_next(d, e)) {
+        char proto[32];
+        size_t plen = 0;
+        int64_t port = 0;
+        uint32_t seen = 0;
+        int x;
+
+        proto[0] = '\0';
+        if (ts_json_is_null(d, e)) continue;
+        if (ts_json_type_of(d, e) != TS_JSON_OBJECT) return refuse(res, TS_NM_ERR_TYPE, d, e);
+        for (k = ts_json_first(d, e); k >= 0; k = ts_json_next(d, k)) {
+            int f = field_of(d, k, svc_fields, 2), v = k + 1;
+            if (f < 0) continue;
+            if (seen & (1u << f)) return refuse(res, TS_NM_ERR_DUPLICATE, d, k);
+            seen |= 1u << f;
+            if (f == 0) {
+                x = get_text(d, v, proto, sizeof(proto), &plen, res);
+                if (!x) return 0;
+            } else {
+                if (!get_i64(d, v, &port, res)) return 0;
+                if (port < 0 || port > 65535) return refuse(res, TS_NM_ERR_VALUE, d, v);
+            }
+        }
+        if (strcmp(proto, "peerapi4") == 0) in->n.peerapi4 = (uint16_t)port;
+        else if (strcmp(proto, "peerapi6") == 0) in->n.peerapi6 = (uint16_t)port;
+    }
+    return 1;
+}
+
+static int hostinfo_read(const ts_json* d, int t, ts_node_in* in, ts_netmap_result* res)
+{
+    static const char* const hi_fields[1] = { "Services" };
+    uint32_t seen = 0;
+    int k;
+
+    if (ts_json_is_null(d, t)) return 1;
+    if (ts_json_type_of(d, t) != TS_JSON_OBJECT) return refuse(res, TS_NM_ERR_TYPE, d, t);
+    for (k = ts_json_first(d, t); k >= 0; k = ts_json_next(d, k)) {
+        int f = field_of(d, k, hi_fields, 1);
+        if (f != 0) continue;
+        if (seen) return refuse(res, TS_NM_ERR_DUPLICATE, d, k);
+        seen = 1;
+        if (!services_read(d, k + 1, in, res)) return 0;
+    }
+    return 1;
+}
+
+/* Node.CapMap / Capabilities: our node attributes drive:share and drive:access. */
+static int capmap_read(const ts_json* d, int t, ts_node_in* in, ts_netmap_result* res)
+{
+    int k;
+
+    if (ts_json_is_null(d, t)) return 1;
+    if (ts_json_type_of(d, t) != TS_JSON_OBJECT) return refuse(res, TS_NM_ERR_TYPE, d, t);
+    for (k = ts_json_first(d, t); k >= 0; k = ts_json_next(d, k)) {
+        int v = k + 1;
+        ts_json_type ty = ts_json_type_of(d, v);
+        if (ty != TS_JSON_NULL && ty != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, v);
+        if (ts_json_key_is(d, k, "drive:share")) in->n.flags |= TS_NODE_DRIVE_SHARE;
+        else if (ts_json_key_is(d, k, "drive:access")) in->n.flags |= TS_NODE_DRIVE_ACCESS;
+    }
+    return 1;
+}
+
+static int caps_read(const ts_json* d, int t, ts_node_in* in, ts_netmap_result* res)
+{
+    int e;
+
+    if (ts_json_is_null(d, t)) return 1;
+    if (ts_json_type_of(d, t) != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, t);
+    for (e = ts_json_first(d, t); e >= 0; e = ts_json_next(d, e)) {
+        char cap[64];
+        size_t len = 0;
+        int x = get_text(d, e, cap, sizeof(cap), &len, res);
+        if (!x) return 0;
+        if (x == 2) continue;
+        if (strcmp(cap, "drive:share") == 0) in->n.flags |= TS_NODE_DRIVE_SHARE;
+        else if (strcmp(cap, "drive:access") == 0) in->n.flags |= TS_NODE_DRIVE_ACCESS;
     }
     return 1;
 }
@@ -640,6 +734,18 @@ static int node_read(ts_netmap* nm, const ts_json* d, int t, ts_netmap_result* r
             if (ts_json_type_of(d, v) != TS_JSON_STRING) return refuse(res, TS_NM_ERR_TYPE, d, v);
             /* longer than any "127.3.3.40:N" we take - Go would still read one padded with zeros */
             has_legacy = ts_json_str(d, v, legacy, sizeof(legacy), &legacy_len);
+            break;
+        case NF_HOSTINFO:
+            if (!hostinfo_read(d, v, in, res)) return 0;
+            in->n.fp += fp_value(d, (unsigned)f, v);
+            break;
+        case NF_CAPMAP:
+            if (!capmap_read(d, v, in, res)) return 0;
+            in->n.fp += fp_value(d, (unsigned)f, v);
+            break;
+        case NF_CAPABILITIES:
+            if (!caps_read(d, v, in, res)) return 0;
+            in->n.fp += fp_value(d, (unsigned)f, v);
             break;
         case NF_ONLINE:
             if (!get_bool(d, v, &set, &val, res)) return 0;
@@ -1635,16 +1741,365 @@ static int dns_read(const ts_json* d, int t, ts_dnsconf* out, ts_netmap_result* 
     return 1;
 }
 
+/* --------------------------------------------------------------------- packet filter: Taildrive caps */
+
+/* A source entry of FilterRule.SrcIPs: "*" (src_any), an IP or CIDR, or something we do not use
+ * (a range, a "cap:..." node capability). Malformed entries are ignored, as filter parsing would
+ * log and leave out. */
+static void filter_src(const char* s, size_t len, ts_filter_rule* r)
+{
+    wg_prefix p;
+    int family;
+    uint8_t addr[16];
+
+    if (len == 1 && s[0] == '*') {
+        r->src_any = 1;
+        return;
+    }
+    if (strchr(s, '/')) {
+        if (len <= ADDRTEXT_MAX && ts_prefix_parse(s, len, &p) && p.family) {
+            if (r->n_srcs < TS_NM_FILTER_SRCS_MAX) r->srcs[r->n_srcs++] = p;
+        }
+        return;
+    }
+    if (len <= ADDRTEXT_MAX && ts_addr_parse(s, len, &family, addr)) {
+        if (r->n_srcs < TS_NM_FILTER_SRCS_MAX) {
+            memset(&p, 0, sizeof(p));
+            p.family = (uint8_t)family;
+            p.cidr = (uint8_t)(family == 4 ? 32 : 128);
+            memcpy(p.addr, addr, 16);
+            r->srcs[r->n_srcs++] = p;
+        }
+    }
+}
+
+static int src_text_ok(const char* s, size_t len)
+{
+    return len <= ADDRTEXT_MAX && !memchr(s, '\0', len);
+}
+
+/* One Taildrive cap grant: {"shares":["*"],"access":"rw"}. */
+static int grant_read(const ts_json* d, int t, ts_drive_grant* g, ts_netmap_result* res)
+{
+    static const char* const grant_fields[2] = { "Shares", "Access" };
+    uint32_t seen = 0;
+    int k;
+
+    memset(g, 0, sizeof(*g));
+    g->access = TS_DRIVE_RO;
+    if (ts_json_is_null(d, t)) return 1;
+    if (ts_json_type_of(d, t) != TS_JSON_OBJECT) return 1;      /* ParsePermissions fails the request, not the map */
+    for (k = ts_json_first(d, t); k >= 0; k = ts_json_next(d, k)) {
+        int f = field_of(d, k, grant_fields, 2), v = k + 1;
+        if (f < 0) continue;
+        if (seen & (1u << f)) return refuse(res, TS_NM_ERR_DUPLICATE, d, k);
+        seen |= 1u << f;
+        if (f == 0) {
+            int e;
+            ts_json_type ty = ts_json_type_of(d, v);
+            if (ty == TS_JSON_NULL) continue;
+            if (ty != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, v);
+            for (e = ts_json_first(d, v); e >= 0; e = ts_json_next(d, e)) {
+                char name[TS_NM_FILTER_SHARE_MAX + 1];
+                size_t len = 0;
+                int x = get_text(d, e, name, sizeof(name), &len, res);
+                if (!x) return 0;
+                if (x == 2 || !len) continue;
+                if (g->n_shares < TS_NM_FILTER_SHARES_MAX) {
+                    memcpy(g->shares[g->n_shares], name, len + 1);
+                    g->n_shares++;
+                }
+            }
+        } else {
+            char acc[16];
+            size_t len = 0;
+            int x = get_text(d, v, acc, sizeof(acc), &len, res);
+            if (!x) return 0;
+            if (x == 1 && strcmp(acc, "rw") == 0) g->access = TS_DRIVE_RW;
+            else g->access = TS_DRIVE_RO;
+        }
+    }
+    return 1;
+}
+
+/* CapMap value for tailscale.com/cap/drive: an array of raw grant objects (null: none). */
+static int drive_values_read(const ts_json* d, int t, ts_filter_rule* r, ts_netmap_result* res)
+{
+    int e;
+    ts_json_type ty = ts_json_type_of(d, t);
+
+    if (ty == TS_JSON_NULL) return 1;
+    if (ty != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, t);
+    for (e = ts_json_first(d, t); e >= 0; e = ts_json_next(d, e)) {
+        ts_drive_grant g;
+        if (!grant_read(d, e, &g, res)) return 0;
+        if (!g.n_shares) continue;
+        if (r->n_grants < TS_NM_FILTER_GRANTS_MAX) r->grants[r->n_grants++] = g;
+        else res->filter_dropped++;
+    }
+    return 1;
+}
+
+/* One CapGrant, into `out` when non-NULL; returns 1 with *kept set whether it grants anything. */
+static int capgrant_read(const ts_json* d, int t, ts_filter_rule* out, int* kept, ts_netmap_result* res)
+{
+    static const char* const cg_fields[3] = { "Dsts", "Caps", "CapMap" };
+    ts_filter_rule r;
+    uint32_t seen = 0;
+    int k, ok = 1;
+
+    memset(&r, 0, sizeof(r));
+    *kept = 0;
+    if (ts_json_is_null(d, t)) return 1;
+    if (ts_json_type_of(d, t) != TS_JSON_OBJECT) return refuse(res, TS_NM_ERR_TYPE, d, t);
+    for (k = ts_json_first(d, t); k >= 0; k = ts_json_next(d, k)) {
+        int f = field_of(d, k, cg_fields, 3), v = k + 1;
+        if (f < 0) continue;
+        if (seen & (1u << f)) return refuse(res, TS_NM_ERR_DUPLICATE, d, k);
+        seen |= 1u << f;
+        if (f == 0) {                                   /* Dsts: []netip.Prefix */
+            int e;
+            ts_json_type ty = ts_json_type_of(d, v);
+            if (ty == TS_JSON_NULL) continue;
+            if (ty != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, v);
+            for (e = ts_json_first(d, v); e >= 0; e = ts_json_next(d, e)) {
+                char buf[ADDRTEXT_MAX];
+                size_t len = 0;
+                wg_prefix p;
+                int x = get_text(d, e, buf, sizeof(buf), &len, res);
+                if (!x) return 0;
+                if (x != 1 || !ts_prefix_parse(buf, len, &p)) return refuse(res, TS_NM_ERR_VALUE, d, e);
+                if (p.family && r.n_dsts < TS_NM_FILTER_DSTS_MAX) r.dsts[r.n_dsts++] = p;
+            }
+        } else if (f == 1) {                            /* Caps: []PeerCapability (deprecated) */
+            int e;
+            ts_json_type ty = ts_json_type_of(d, v);
+            if (ty == TS_JSON_NULL) continue;
+            if (ty != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, v);
+            for (e = ts_json_first(d, v); e >= 0; e = ts_json_next(d, e)) {
+                char cap[64];
+                size_t len = 0;
+                int x = get_text(d, e, cap, sizeof(cap), &len, res);
+                if (!x) return 0;
+                if (x == 1 && strcmp(cap, "tailscale.com/cap/drive-sharer") == 0) r.sharer = 1;
+            }
+        } else {                                        /* CapMap */
+            int j;
+            ts_json_type ty = ts_json_type_of(d, v);
+            if (ty == TS_JSON_NULL) continue;
+            if (ty != TS_JSON_OBJECT) return refuse(res, TS_NM_ERR_TYPE, d, v);
+            for (j = ts_json_first(d, v); j >= 0; j = ts_json_next(d, j)) {
+                if (ts_json_key_is(d, j, "tailscale.com/cap/drive-sharer")) {
+                    ts_json_type vt = ts_json_type_of(d, j + 1);
+                    if (vt != TS_JSON_NULL && vt != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, j + 1);
+                    r.sharer = 1;
+                } else if (ts_json_key_is(d, j, "tailscale.com/cap/drive")) {
+                    r.drive_cap = 1;
+                    if (!drive_values_read(d, j + 1, &r, res)) return 0;
+                }
+            }
+        }
+    }
+    if (out && (r.sharer || r.drive_cap || r.n_grants) && r.n_dsts) {
+        *out = r;
+        *kept = 1;
+    } else {
+        *kept = r.sharer || r.drive_cap || r.n_grants;
+        if (*kept) res->filter_dropped++;
+    }
+    (void)ok;
+    return 1;
+}
+
+/* One FilterRule: keep only its CapGrants that mention Taildrive. */
+static int filter_rule_read(const ts_json* d, int t, ts_filter_rule* out, size_t cap, size_t* n,
+                            ts_netmap_result* res)
+{
+    static const char* const rule_fields[2] = { "SrcIPs", "CapGrant" };
+    ts_filter_rule base;
+    uint32_t seen = 0;
+    int k, e;
+
+    memset(&base, 0, sizeof(base));
+    if (ts_json_is_null(d, t)) return 1;
+    if (ts_json_type_of(d, t) != TS_JSON_OBJECT) return refuse(res, TS_NM_ERR_TYPE, d, t);
+    for (k = ts_json_first(d, t); k >= 0; k = ts_json_next(d, k)) {
+        int f = field_of(d, k, rule_fields, 2), v = k + 1;
+        if (f < 0) continue;
+        if (seen & (1u << f)) return refuse(res, TS_NM_ERR_DUPLICATE, d, k);
+        seen |= 1u << f;
+        if (f == 0) {
+            ts_json_type ty = ts_json_type_of(d, v);
+            if (ty == TS_JSON_NULL) continue;
+            if (ty != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, v);
+            for (e = ts_json_first(d, v); e >= 0; e = ts_json_next(d, e)) {
+                char src[ADDRTEXT_MAX + 8];
+                size_t len = 0;
+                int x = get_text(d, e, src, sizeof(src), &len, res);
+                if (!x) return 0;
+                if (x == 1 && src_text_ok(src, len)) filter_src(src, len, &base);
+            }
+        } else {
+            ts_json_type ty = ts_json_type_of(d, v);
+            if (ty == TS_JSON_NULL) continue;
+            if (ty != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, v);
+            for (e = ts_json_first(d, v); e >= 0; e = ts_json_next(d, e)) {
+                ts_filter_rule one;
+                int kept = 0;
+                if (!capgrant_read(d, e, out ? &one : &one, &kept, res)) return 0;
+                if (!kept) continue;
+                one.src_any = base.src_any;
+                one.n_srcs = base.n_srcs;
+                memcpy(one.srcs, base.srcs, base.n_srcs * sizeof(base.srcs[0]));
+                if (out) {
+                    if (*n < cap) out[(*n)++] = one;
+                    else res->filter_dropped++;
+                }
+            }
+        }
+    }
+    return 1;
+}
+
+static int filter_rules_read(const ts_json* d, int t, ts_filter_rule* out, size_t cap, size_t* n,
+                             ts_netmap_result* res)
+{
+    int e;
+
+    *n = 0;
+    if (ts_json_is_null(d, t)) return 1;
+    if (ts_json_type_of(d, t) != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, t);
+    for (e = ts_json_first(d, t); e >= 0; e = ts_json_next(d, e))
+        if (!filter_rule_read(d, e, out, cap, n, res)) return 0;
+    return 1;
+}
+
+static int packetfilters_check(const ts_json* d, int t, ts_netmap_result* res)
+{
+    int k;
+
+    if (ts_json_is_null(d, t)) return 1;
+    if (ts_json_type_of(d, t) != TS_JSON_OBJECT) return refuse(res, TS_NM_ERR_TYPE, d, t);
+    for (k = ts_json_first(d, t); k >= 0; k = ts_json_next(d, k)) {
+        int v = k + 1;
+        ts_json_type ty = ts_json_type_of(d, v);
+        if (ty == TS_JSON_NULL) continue;
+        if (ty != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, v);
+        if (!filter_rules_read(d, v, NULL, 0, &(size_t){0}, res)) return 0;
+    }
+    return 1;
+}
+
+static ts_named_filter* filter_find(ts_netmap* nm, const char* name)
+{
+    size_t i;
+    for (i = 0; i < TS_NM_FILTERS_MAX; i++)
+        if (nm->filters[i].used && strcmp(nm->filters[i].name, name) == 0) return &nm->filters[i];
+    return NULL;
+}
+
+static void filter_set(ts_netmap* nm, const ts_json* d, int t, const char* name, ts_netmap_result* res)
+{
+    ts_named_filter* f = filter_find(nm, name);
+    size_t i, n = 0;
+
+    if (!f) {
+        for (i = 0; i < TS_NM_FILTERS_MAX && nm->filters[i].used; i++) {}
+        if (i == TS_NM_FILTERS_MAX) {
+            res->filter_dropped++;
+            return;
+        }
+        f = &nm->filters[i];
+        memset(f, 0, sizeof(*f));
+        f->used = 1;
+        snprintf(f->name, sizeof(f->name), "%s", name);
+        nm->n_filters++;
+    }
+    f->n = 0;
+    filter_rules_read(d, t, f->rules, TS_NM_FILTER_RULES_MAX, &n, res);
+    f->n = n > TS_NM_FILTER_RULES_MAX ? TS_NM_FILTER_RULES_MAX : n;
+}
+
+static void filter_delete(ts_netmap* nm, const char* name)
+{
+    ts_named_filter* f = filter_find(nm, name);
+    if (!f) return;
+    f->used = 0;
+    f->n = 0;
+    nm->n_filters--;
+}
+
+static void filters_clear(ts_netmap* nm)
+{
+    memset(nm->filters, 0, sizeof(nm->filters));
+    nm->n_filters = 0;
+}
+
+/* PacketFilter = base; PacketFilters = named chunks (with "*": null clearing all). */
+static void filters_apply(ts_netmap* nm, const ts_json* d, int pf, int pfs, ts_netmap_result* res)
+{
+    int k;
+
+    if (pf >= 0) filter_set(nm, d, pf, "base", res);
+    if (pfs < 0) return;
+    for (k = ts_json_first(d, pfs); k >= 0; k = ts_json_next(d, k)) {
+        if (ts_json_key_is(d, k, "*") && ts_json_is_null(d, k + 1)) {
+            filters_clear(nm);
+            break;
+        }
+    }
+    for (k = ts_json_first(d, pfs); k >= 0; k = ts_json_next(d, k)) {
+        char name[TS_NM_FILTER_NAME_MAX + 1];
+        size_t len = 0;
+        int v = k + 1;
+        if (ts_json_key_is(d, k, "*")) continue;
+        if (!ts_json_str(d, k, name, sizeof(name), &len) || len > TS_NM_FILTER_NAME_MAX || memchr(name, '\0', len)) {
+            res->filter_dropped++;
+            continue;
+        }
+        if (ts_json_is_null(d, v)) filter_delete(nm, name);
+        else filter_set(nm, d, v, name, res);
+    }
+}
+
+static int filter_rule_matches(const ts_netmap* nm, const ts_filter_rule* r, int family, const uint8_t* addr)
+{
+    size_t i;
+    int src = r->src_any, dst = 0;
+
+    if (!src) {
+        for (i = 0; i < r->n_srcs; i++)
+            if (pfx_contains(&r->srcs[i], family, addr)) {
+                src = 1;
+                break;
+            }
+    }
+    if (!src) return 0;
+    for (i = 0; i < nm->self.n_addrs; i++) {
+        const wg_prefix* a = &nm->self_addrs[i];
+        size_t j;
+        if (!family || a->family != family) continue;
+        for (j = 0; j < r->n_dsts; j++)
+            if (pfx_contains(&r->dsts[j], family, a->addr)) {
+                dst = 1;
+                break;
+            }
+        if (dst) break;
+    }
+    return dst;
+}
+
 /* --------------------------------------------------------------------- a message */
 
 enum {
     MF_KEEPALIVE, MF_CONTROLTIME, MF_NODE, MF_DERPMAP, MF_PEERS, MF_CHANGED, MF_REMOVED, MF_PATCH,
-    MF_SEEN, MF_ONLINE, MF_DOMAIN, MF_DNS, MF_COUNT
+    MF_SEEN, MF_ONLINE, MF_DOMAIN, MF_DNS, MF_PACKETFILTER, MF_PACKETFILTERS, MF_COUNT
 };
 
 static const char* const msg_fields[MF_COUNT] = {
     "KeepAlive", "ControlTime", "Node", "DERPMap", "Peers", "PeersChanged", "PeersRemoved",
-    "PeersChangedPatch", "PeerSeenChange", "OnlineChange", "Domain", "DNSConfig"
+    "PeersChangedPatch", "PeerSeenChange", "OnlineChange", "Domain", "DNSConfig", "PacketFilter",
+    "PacketFilters"
 };
 
 typedef struct {
@@ -1679,7 +2134,7 @@ static int msg_scan(const ts_json* d, msg_in* m, ts_netmap_result* res)
         }
         if (ty == TS_JSON_NULL) continue;
         switch (f) {
-        case MF_NODE: case MF_DERPMAP: case MF_SEEN: case MF_ONLINE: case MF_DNS:
+        case MF_NODE: case MF_DERPMAP: case MF_SEEN: case MF_ONLINE: case MF_DNS: case MF_PACKETFILTERS:
             want = TS_JSON_OBJECT;
             break;
         case MF_DOMAIN:
@@ -1746,6 +2201,11 @@ static int msg_check(ts_netmap* nm, const ts_json* d, msg_in* m, ts_netmap_resul
     if (m->tok[MF_ONLINE] >= 0 && !idmap_check(d, m->tok[MF_ONLINE], res)) return 0;
     if (m->tok[MF_DERPMAP] >= 0 && !derp_check(d, m->tok[MF_DERPMAP], res)) return 0;
     if (m->tok[MF_DNS] >= 0 && !dns_read(d, m->tok[MF_DNS], NULL, res)) return 0;
+    if (m->tok[MF_PACKETFILTER] >= 0) {
+        size_t dummy = 0;
+        if (!filter_rules_read(d, m->tok[MF_PACKETFILTER], NULL, 0, &dummy, res)) return 0;
+    }
+    if (m->tok[MF_PACKETFILTERS] >= 0 && !packetfilters_check(d, m->tok[MF_PACKETFILTERS], res)) return 0;
     return 1;
 }
 
@@ -1858,6 +2318,7 @@ static void reset_all(ts_netmap* nm)
     memset(&nm->derp, 0, sizeof(nm->derp));
     nm->derp.str_used = 1;
     memset(&nm->dns, 0, sizeof(nm->dns));
+    filters_clear(nm);
     nm->incomplete = 0;
 }
 
@@ -2053,7 +2514,7 @@ static void msg_commit(ts_netmap* nm, const ts_json* d, const msg_in* m, ts_time
         reset_all(nm);
         nm->fresh = 0;
         res->changed |= TS_NM_CHANGED_RESET | TS_NM_CHANGED_PEERS | TS_NM_CHANGED_DERP | TS_NM_CHANGED_DOMAIN |
-                        TS_NM_CHANGED_DNS;
+                        TS_NM_CHANGED_DNS | TS_NM_CHANGED_FILTER;
     }
     if (m->tok[MF_NODE] >= 0) {
         node_read(nm, d, m->tok[MF_NODE], NULL);
@@ -2084,6 +2545,10 @@ static void msg_commit(ts_netmap* nm, const ts_json* d, const msg_in* m, ts_time
     if (m->tok[MF_DNS] >= 0) {
         dns_read(d, m->tok[MF_DNS], &nm->dns, NULL);
         res->changed |= TS_NM_CHANGED_DNS;
+    }
+    if (m->tok[MF_PACKETFILTER] >= 0 || m->tok[MF_PACKETFILTERS] >= 0) {
+        filters_apply(nm, d, m->tok[MF_PACKETFILTER], m->tok[MF_PACKETFILTERS], res);
+        res->changed |= TS_NM_CHANGED_FILTER;
     }
 }
 
@@ -2294,6 +2759,95 @@ size_t ts_node_display_name(const ts_netmap* nm, const ts_node* n, char* out, si
     memcpy(out, name, len);
     out[len] = '\0';
     return len;
+}
+
+/* --------------------------------------------------------------------- packet filter queries */
+
+uint16_t ts_node_peerapi4(const ts_node* n)
+{
+    return n ? n->peerapi4 : 0;
+}
+
+uint16_t ts_node_peerapi6(const ts_node* n)
+{
+    return n ? n->peerapi6 : 0;
+}
+
+int ts_netmap_self_drive_share(const ts_netmap* nm)
+{
+    return nm->has_self && (nm->self.flags & TS_NODE_DRIVE_SHARE);
+}
+
+int ts_netmap_self_drive_access(const ts_netmap* nm)
+{
+    return nm->has_self && (nm->self.flags & TS_NODE_DRIVE_ACCESS);
+}
+
+const ts_node* ts_netmap_find_addr(const ts_netmap* nm, int family, const uint8_t* addr, ts_time now)
+{
+    size_t i, j;
+
+    (void)now;
+    for (i = 0; i < nm->n; i++) {
+        const ts_node* x = &nm->nodes[nm->by_id[i]];
+        const wg_prefix* a = ts_node_addrs(nm, x);
+        for (j = 0; j < x->n_addrs; j++)
+            if (a[j].family == family && pfx_contains(&a[j], family, addr)) return x;
+    }
+    return NULL;
+}
+
+int ts_netmap_peer_has_sharer(const ts_netmap* nm, int family, const uint8_t* addr)
+{
+    size_t i, j, k;
+
+    for (i = 0; i < TS_NM_FILTERS_MAX; i++) {
+        const ts_named_filter* f = &nm->filters[i];
+        if (!f->used) continue;
+        for (j = 0; j < f->n; j++)
+            if (f->rules[j].sharer && filter_rule_matches(nm, &f->rules[j], family, addr)) return 1;
+    }
+    (void)k;
+    return 0;
+}
+
+int ts_netmap_peer_has_drive(const ts_netmap* nm, int family, const uint8_t* addr)
+{
+    size_t i, j;
+
+    for (i = 0; i < TS_NM_FILTERS_MAX; i++) {
+        const ts_named_filter* f = &nm->filters[i];
+        if (!f->used) continue;
+        for (j = 0; j < f->n; j++)
+            if (f->rules[j].drive_cap && filter_rule_matches(nm, &f->rules[j], family, addr)) return 1;
+    }
+    return 0;
+}
+
+int ts_netmap_drive_perm(const ts_netmap* nm, int family, const uint8_t* addr, const char* share)
+{
+    int best = TS_DRIVE_NONE;
+    size_t i, j, k, m;
+
+    if (!share) return TS_DRIVE_NONE;
+    for (i = 0; i < TS_NM_FILTERS_MAX; i++) {
+        const ts_named_filter* f = &nm->filters[i];
+        if (!f->used) continue;
+        for (j = 0; j < f->n; j++) {
+            const ts_filter_rule* r = &f->rules[j];
+            if (!r->n_grants || !filter_rule_matches(nm, r, family, addr)) continue;
+            for (k = 0; k < r->n_grants; k++) {
+                const ts_drive_grant* g = &r->grants[k];
+                for (m = 0; m < g->n_shares; m++) {
+                    if (strcmp(g->shares[m], "*") == 0 || strcmp(g->shares[m], share) == 0) {
+                        if (g->access > best) best = g->access;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    return best;
 }
 
 /* --------------------------------------------------------------------- routing */

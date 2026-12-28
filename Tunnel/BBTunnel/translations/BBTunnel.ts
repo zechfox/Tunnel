@@ -1298,6 +1298,54 @@
         <translation type="unfinished"></translation>
     </message>
     <message>
+        <source>Taildrive</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>WebDAV at http://100.100.100.100:8080/</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Sharing is allowed by the tailnet.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Sharing needs the drive:share node attribute in the tailnet&apos;s ACLs.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Remote shares open at http://100.100.100.100:8080/</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Access needs the drive:access node attribute.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Remove</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Share name (a-z, 0-9, _)</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Folder path, e.g. /accounts/1000/shared/documents</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Add a share</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Copy the WebDAV address</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>The WebDAV address is copied</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
         <source>Log in: %1</source>
         <translation type="unfinished"></translation>
     </message>

@@ -8,6 +8,7 @@
 #include "bt_log.h"
 #include "bt_tailscale.h"
 #include "ts_profile.h"
+#include "bt_taildrive.h"
 #include "wg_conf.h"
 
 #include <arpa/inet.h>
@@ -680,6 +681,7 @@ static void cmd_profile_delete(client* c)
 
     if (!id) return;
     bt_tunnel_down(m.id);
+    if (is_tailscale(&m)) bt_drive_shares_clear(O.store, m.id);
     if (!bt_store_delete(O.store, m.id)) {
         reply_err(c, cmd, BT_ERR_SYSTEM, strerror(errno), 0);
         return;
@@ -766,6 +768,151 @@ static void cmd_tailscale_nodes(client* c)
         send_block(c, &w);
     }
     begin(&w, "reply", cmd);
+    bt_put_u64(&w, "count", (uint64_t)n);
+    reply_ok(c, &w);
+}
+
+/* Taildrive shares of a Tailscale profile (docs/TAILSCALE.md, section 11f). */
+static void cmd_tailscale_drive_get(client* c)
+{
+    const char* cmd = "tailscale.drive.get";
+    bt_meta m;
+    const char* id = arg_profile(c, cmd, &m);
+    bt_drive_share list[BT_DRIVE_SHARES_MAX];
+    size_t n = 0, i;
+    bt_tunnel* t;
+    bt_ts* ts;
+    bt_writer w;
+
+    if (!id) return;
+    if (!is_tailscale(&m)) {
+        reply_err(c, cmd, BT_ERR_REQUEST, "not a Tailscale profile", 0);
+        return;
+    }
+    if (!bt_drive_shares_load(O.store, id, list, BT_DRIVE_SHARES_MAX, &n)) {
+        if (n == 0) {
+            reply_err(c, cmd, BT_ERR_SYSTEM, "the shares file cannot be read", 0);
+            return;
+        }
+    }
+    for (i = 0; i < n && i < BT_DRIVE_SHARES_MAX; i++) {
+        begin(&w, "item", "share");
+        bt_put(&w, "profile", id);
+        bt_put(&w, "name", list[i].name);
+        bt_put(&w, "path", list[i].path);
+        send_block(c, &w);
+    }
+    begin(&w, "reply", cmd);
+    bt_put(&w, "profile", id);
+    bt_put_u64(&w, "count", n < BT_DRIVE_SHARES_MAX ? n : BT_DRIVE_SHARES_MAX);
+    t = bt_tunnel_find(id);
+    ts = t ? bt_tunnel_ts(t) : NULL;
+    if (ts) bt_ts_drive_describe(ts, &w);
+    reply_ok(c, &w);
+}
+
+static void cmd_tailscale_drive_add(client* c)
+{
+    const char* cmd = "tailscale.drive.add";
+    bt_meta m;
+    const char* id = arg_profile(c, cmd, &m);
+    size_t nlen, plen;
+    const char* name;
+    const char* path;
+    char err[256] = "", norm[BT_DRIVE_NAME_MAX + 1] = "";
+    bt_tunnel* t;
+    bt_writer w;
+
+    if (!id) return;
+    if (!is_tailscale(&m)) {
+        reply_err(c, cmd, BT_ERR_REQUEST, "not a Tailscale profile", 0);
+        return;
+    }
+    name = bt_get_len(&req, "name", &nlen);
+    path = bt_get_len(&req, "path", &plen);
+    if (!name || !path) {
+        reply_err(c, cmd, BT_ERR_REQUEST, "name= and path= are required", 0);
+        return;
+    }
+    if (!bt_drive_share_add(O.store, id, name, path, norm, sizeof(norm), err, sizeof(err))) {
+        reply_err(c, cmd, BT_ERR_REQUEST, err[0] ? err : "cannot add the share", 0);
+        return;
+    }
+    t = bt_tunnel_find(id);
+    if (t && bt_tunnel_ts(t)) bt_ts_drive_reload(bt_tunnel_ts(t));
+    BT_I("profile %s: drive share %s -> %s", id, norm, path);
+    begin(&w, "reply", cmd);
+    bt_put(&w, "profile", id);
+    bt_put(&w, "name", norm);
+    reply_ok(c, &w);
+    bt_ctl_event_profile(id, "updated");
+}
+
+static void cmd_tailscale_drive_remove(client* c)
+{
+    const char* cmd = "tailscale.drive.remove";
+    bt_meta m;
+    const char* id = arg_profile(c, cmd, &m);
+    const char* name;
+    char err[256] = "", norm[BT_DRIVE_NAME_MAX + 1] = "";
+    bt_tunnel* t;
+    bt_writer w;
+
+    if (!id) return;
+    if (!is_tailscale(&m)) {
+        reply_err(c, cmd, BT_ERR_REQUEST, "not a Tailscale profile", 0);
+        return;
+    }
+    name = bt_get(&req, "name");
+    if (!name) {
+        reply_err(c, cmd, BT_ERR_REQUEST, "name= is required", 0);
+        return;
+    }
+    if (!bt_drive_share_remove(O.store, id, name, err, sizeof(err))) {
+        reply_err(c, cmd, BT_ERR_PROFILE, err[0] ? err : "no such share", 0);
+        return;
+    }
+    bt_drive_name_normalize(name, norm, sizeof(norm));
+    t = bt_tunnel_find(id);
+    if (t && bt_tunnel_ts(t)) bt_ts_drive_reload(bt_tunnel_ts(t));
+    BT_I("profile %s: drive share %s removed", id, norm);
+    begin(&w, "reply", cmd);
+    bt_put(&w, "profile", id);
+    bt_put(&w, "name", norm);
+    reply_ok(c, &w);
+    bt_ctl_event_profile(id, "updated");
+}
+
+static void cmd_tailscale_drive_peers(client* c)
+{
+    const char* cmd = "tailscale.drive.peers";
+    bt_meta m;
+    const char* id = arg_profile(c, cmd, &m);
+    bt_tunnel* t;
+    bt_ts* ts;
+    bt_writer w;
+    size_t i, n;
+
+    if (!id) return;
+    if (!is_tailscale(&m)) {
+        reply_err(c, cmd, BT_ERR_REQUEST, "not a Tailscale profile", 0);
+        return;
+    }
+    t = bt_tunnel_find(id);
+    ts = t ? bt_tunnel_ts(t) : NULL;
+    if (!ts) {
+        reply_err(c, cmd, BT_ERR_BUSY, "the tunnel is not up: no tailnet", 0);
+        return;
+    }
+    n = bt_ts_drive_peer_count(ts);
+    for (i = 0; i < n; i++) {
+        begin(&w, "item", "peer");
+        bt_put(&w, "profile", id);
+        bt_ts_drive_peer_put(ts, i, &w);
+        send_block(c, &w);
+    }
+    begin(&w, "reply", cmd);
+    bt_put(&w, "profile", id);
     bt_put_u64(&w, "count", (uint64_t)n);
     reply_ok(c, &w);
 }
@@ -935,6 +1082,10 @@ static void handle(client* c)
         { "tunnel.up", cmd_tunnel_up },
         { "tunnel.down", cmd_tunnel_down },
         { "tailscale.nodes", cmd_tailscale_nodes },
+        { "tailscale.drive.get", cmd_tailscale_drive_get },
+        { "tailscale.drive.add", cmd_tailscale_drive_add },
+        { "tailscale.drive.remove", cmd_tailscale_drive_remove },
+        { "tailscale.drive.peers", cmd_tailscale_drive_peers },
         { "status", cmd_status },
         { "watch", cmd_watch },
         { "settings.get", cmd_settings_get },

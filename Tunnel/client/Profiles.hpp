@@ -74,6 +74,13 @@ class Profile: public QObject
     // tailscale.nodes (loadNodes): { name, addresses, online ("1", "0", "" unknown), expired, relay
     // (its home DERP region's number, 0 unknown), active, rx, tx } each, in the netmap's order.
     Q_PROPERTY(QVariantList nodes READ nodes NOTIFY nodesChanged)
+    // Taildrive (docs/TAILSCALE.md section 11f): the node attributes, our shares ({name, path}) and
+    // the peers whose shares are reachable ({name, address, port, url}).
+    Q_PROPERTY(bool driveShare READ driveShare NOTIFY driveChanged)
+    Q_PROPERTY(bool driveAccess READ driveAccess NOTIFY driveChanged)
+    Q_PROPERTY(int drivePort READ drivePort NOTIFY driveChanged)
+    Q_PROPERTY(QVariantList driveShares READ driveShares NOTIFY driveChanged)
+    Q_PROPERTY(QVariantList drivePeers READ drivePeers NOTIFY driveChanged)
 public:
     explicit Profile(const QString& id, QObject* parent = 0);
 
@@ -97,6 +104,11 @@ public:
     bool detailsLoaded() const { return m_detailsLoaded; }
     QVariantMap tailnet() const { return m_tailnet; }
     QVariantList nodes() const { return m_nodes; }
+    bool driveShare() const { return m_driveShare; }
+    bool driveAccess() const { return m_driveAccess; }
+    int drivePort() const { return m_drivePort; }
+    QVariantList driveShares() const { return m_driveShares; }
+    QVariantList drivePeers() const { return m_drivePeers; }
 
     // From a profile.list item. true when anything changed.
     bool setSummary(const QVariantMap& item);
@@ -108,6 +120,8 @@ public:
     void setStats(const QVariantMap& data);
     void setDetails(const QVariantMap& reply);
     void setNodes(const QVariantList& items);
+    void setDrive(const QVariantMap& reply, const QVariantList& items);
+    void setDrivePeers(const QVariantList& items);
 
 Q_SIGNALS:
     void changed();
@@ -115,6 +129,7 @@ Q_SIGNALS:
     void detailsChanged();
     void tailnetChanged();
     void nodesChanged();
+    void driveChanged();
     // For the service: the state moved from `was`.
     void stateMoved(const QString& was);
 
@@ -136,6 +151,11 @@ private:
     bool m_detailsLoaded;
     QVariantMap m_tailnet;
     QVariantList m_nodes;
+    bool m_driveShare;
+    bool m_driveAccess;
+    int m_drivePort;
+    QVariantList m_driveShares;
+    QVariantList m_drivePeers;
 };
 
 class ProfileList: public QObject
@@ -191,6 +211,11 @@ public:
     // tailscale.nodes into the profile's nodes: a page asks while it is open (the daemon answers
     // only while the tunnel is up - else the list empties).
     Q_INVOKABLE void loadNodes(const QString& id);
+    // Taildrive: shares of the profile, adding/removing one, and the peers whose shares are reachable.
+    Q_INVOKABLE void loadDrive(const QString& id);
+    Q_INVOKABLE void addDriveShare(const QString& id, const QString& name, const QString& path);
+    Q_INVOKABLE void removeDriveShare(const QString& id, const QString& name);
+    Q_INVOKABLE void loadDrivePeers(const QString& id);
     // profile.get into the profile's details; kept current (a profile event loads them again) while
     // wanted - a profile page is open.
     Q_INVOKABLE void loadDetails(const QString& id);
@@ -248,6 +273,9 @@ private:
     QSet<int> m_imports;
     QHash<int, QString> m_detailRequests;
     QHash<int, QString> m_nodeRequests;
+    QHash<int, QString> m_driveRequests;
+    QHash<int, QString> m_drivePeerRequests;
+    QHash<int, QString> m_driveCommands;
     QHash<QString, int> m_detailsWanted;
     // A tunnel event for a profile the list does not have yet: a refresh is on its way.
     bool m_refreshing;

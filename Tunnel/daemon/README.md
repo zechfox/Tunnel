@@ -45,6 +45,10 @@ Root-демон `bbtunneld`: владеет `/dev/tunN`, ставит маршр
 | `test/qnx/run.sh`, `test/qnx/dns_probe.c` | раздел DNS QNX-бэкенда (`status_public`, `_CS_RESOLVE`, журнал) на хосте: вынимается из `bt_plat_qnx.c` как есть, заглушки вместо `confstr` и PPS |
 | `probe/` | зонд tun для телефона (этап 1) |
 
+Taildrive (`src/bt_taildrive.c`, `test/test_taildrive.c`): папки узла по WebDAV в peer API и локальный
+WebDAV `100.100.100.100:8080`; подробности и ограничения - `docs/TAILSCALE.md` §11f, команды -
+`docs/DAEMON.md` §3 (`tailscale.drive.*`).
+
 ## Сборка и тесты
 
 ```

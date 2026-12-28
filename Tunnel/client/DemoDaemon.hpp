@@ -16,6 +16,7 @@
 #define TUNNEL_DEMODAEMON_HPP_
 
 #include <QList>
+#include <QPair>
 #include <QObject>
 #include <QString>
 #include <QStringList>
@@ -91,6 +92,7 @@ private:
     QList<Tunnel> m_tunnels;
     QString m_alwaysOn;
     QString m_alwaysOnTailscale;
+    QList<QPair<QString, QString> > m_driveShares;
     bool m_stats;
     int m_ticks;
     int m_nextId;

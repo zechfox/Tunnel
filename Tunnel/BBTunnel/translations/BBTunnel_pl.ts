@@ -1298,6 +1298,54 @@
         <translation>Link logowania i jego kod QR są na stronie profilu w Tunnel.</translation>
     </message>
     <message>
+        <source>Taildrive</source>
+        <translation>Taildrive</translation>
+    </message>
+    <message>
+        <source>WebDAV at http://100.100.100.100:8080/</source>
+        <translation>WebDAV pod http://100.100.100.100:8080/</translation>
+    </message>
+    <message>
+        <source>Sharing is allowed by the tailnet.</source>
+        <translation>Udostępnianie jest dozwolone w sieci.</translation>
+    </message>
+    <message>
+        <source>Sharing needs the drive:share node attribute in the tailnet&apos;s ACLs.</source>
+        <translation>Udostępnianie wymaga atrybutu węzła drive:share w ACL sieci.</translation>
+    </message>
+    <message>
+        <source>Remote shares open at http://100.100.100.100:8080/</source>
+        <translation>Zdalne udziały są pod http://100.100.100.100:8080/</translation>
+    </message>
+    <message>
+        <source>Access needs the drive:access node attribute.</source>
+        <translation>Dostęp wymaga atrybutu węzła drive:access.</translation>
+    </message>
+    <message>
+        <source>Remove</source>
+        <translation>Usuń</translation>
+    </message>
+    <message>
+        <source>Share name (a-z, 0-9, _)</source>
+        <translation>Nazwa udziału (a-z, 0-9, _)</translation>
+    </message>
+    <message>
+        <source>Folder path, e.g. /accounts/1000/shared/documents</source>
+        <translation>Ścieżka folderu, np. /accounts/1000/shared/documents</translation>
+    </message>
+    <message>
+        <source>Add a share</source>
+        <translation>Dodaj udział</translation>
+    </message>
+    <message>
+        <source>Copy the WebDAV address</source>
+        <translation>Kopiuj adres WebDAV</translation>
+    </message>
+    <message>
+        <source>The WebDAV address is copied</source>
+        <translation>Adres WebDAV skopiowany</translation>
+    </message>
+    <message>
         <source>Log in: %1</source>
         <translation>Zaloguj się: %1</translation>
     </message>

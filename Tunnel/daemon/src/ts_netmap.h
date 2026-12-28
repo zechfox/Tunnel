@@ -147,6 +147,8 @@ int ts_key_parse(const char* s, size_t len, const char* prefix, uint8_t out[32])
 #define TS_NODE_UNSIGNED        0x0020      /* UnsignedPeerAPIOnly */
 #define TS_NODE_WG_ONLY         0x0040      /* IsWireGuardOnly: no DERP, no disco */
 #define TS_NODE_ALLOWED_ADDRS   0x0080      /* its AllowedIPs are its Addresses (kept once) */
+#define TS_NODE_DRIVE_SHARE     0x0100      /* NodeAttrsTaildriveShare: "drive:share" */
+#define TS_NODE_DRIVE_ACCESS    0x0200      /* NodeAttrsTaildriveAccess: "drive:access" */
 
 typedef struct {
     int64_t   id;                       /* NodeID */
@@ -160,6 +162,8 @@ typedef struct {
     uint16_t  n_addrs;                  /* Addresses: ts_node_addrs */
     uint16_t  n_allowed;                /* AllowedIPs after upgradeNode: ts_node_allowed */
     uint16_t  name_len;                 /* Name: ts_node_name */
+    uint16_t  peerapi4;                 /* Hostinfo.Services peerapi4 port; 0 = none */
+    uint16_t  peerapi6;                 /* Hostinfo.Services peerapi6 port; 0 = none */
     uint32_t  gen;                      /* ts_netmap.gen of the message that last touched it */
 
     /* The netmap's own bookkeeping below. */
@@ -286,6 +290,53 @@ typedef struct {
     unsigned      left_out;
 } ts_dnsconf;
 
+/* --- packet filter capabilities (Taildrive: docs/TAILSCALE.md section 11f) ------------------ */
+
+/*
+ * MapResponse.PacketFilter / PacketFilters, the part Taildrive needs: capabilities granted from
+ * one peer's address to this node (filter.CapsWithValues). Only rules that name a Taildrive
+ * capability are kept; named filters combine the way control/controlclient/map.go does ("base" is
+ * PacketFilter, "*" with null clears all). A rule's Dst is matched against our own addresses.
+ */
+#define TS_NM_FILTERS_MAX       4           /* named chunks kept: base plus a few */
+#define TS_NM_FILTER_RULES_MAX  16          /* Taildrive rules kept per named chunk */
+#define TS_NM_FILTER_SRCS_MAX   4
+#define TS_NM_FILTER_DSTS_MAX   4
+#define TS_NM_FILTER_GRANTS_MAX 4
+#define TS_NM_FILTER_SHARES_MAX 4
+#define TS_NM_FILTER_SHARE_MAX  63
+#define TS_NM_FILTER_NAME_MAX   31
+
+typedef struct {
+    uint8_t access;                         /* 1 read-only, 2 read-write */
+    uint8_t n_shares;
+    char    shares[TS_NM_FILTER_SHARES_MAX][TS_NM_FILTER_SHARE_MAX + 1];
+} ts_drive_grant;
+
+typedef struct {
+    uint8_t        src_any;                 /* SrcIPs has "*" */
+    uint8_t        n_srcs;
+    wg_prefix      srcs[TS_NM_FILTER_SRCS_MAX];
+    uint8_t        n_dsts;
+    wg_prefix      dsts[TS_NM_FILTER_DSTS_MAX];
+    uint8_t        sharer;                  /* tailscale.com/cap/drive-sharer present */
+    uint8_t        drive_cap;               /* tailscale.com/cap/drive present (any value) */
+    uint8_t        n_grants;
+    ts_drive_grant grants[TS_NM_FILTER_GRANTS_MAX];
+} ts_filter_rule;
+
+typedef struct {
+    int             used;
+    char            name[TS_NM_FILTER_NAME_MAX + 1];
+    size_t          n;
+    ts_filter_rule  rules[TS_NM_FILTER_RULES_MAX];
+} ts_named_filter;
+
+/* Taildrive permissions: none, read-only, read-write. */
+#define TS_DRIVE_NONE       0
+#define TS_DRIVE_RO         1
+#define TS_DRIVE_RW         2
+
 /* --- the netmap ---------------------------------------------------------------------------- */
 
 typedef enum {
@@ -308,6 +359,7 @@ typedef enum {
 #define TS_NM_CHANGED_DOMAIN    0x08
 #define TS_NM_CHANGED_RESET     0x10        /* a session's first message replaced everything */
 #define TS_NM_CHANGED_DNS       0x20        /* DNSConfig came (or a reset dropped it) */
+#define TS_NM_CHANGED_FILTER    0x40        /* PacketFilter/PacketFilters came */
 
 typedef struct {
     int           keepalive;            /* a KeepAlive: nothing else applied */
@@ -315,6 +367,7 @@ typedef struct {
     int           full;                 /* Peers carried the whole list */
     unsigned      peers_dropped;        /* peers of this message left out (limits) */
     unsigned      derp_dropped;         /* DERP regions, nodes or scores left out */
+    unsigned      filter_dropped;       /* Taildrive filter rules beyond the limits */
     int           has_control_time;
     ts_time       control_time;         /* ControlTime: control's clock, for the expiry check */
     ts_netmap_err err;                  /* why the message was refused */
@@ -334,6 +387,8 @@ typedef struct {
     char        domain[TS_NM_DOMAIN_MAX + 1];
     ts_derpmap  derp;
     ts_dnsconf  dns;
+    ts_named_filter filters[TS_NM_FILTERS_MAX];
+    size_t          n_filters;
 
     /* The peers, in the caller's memory: read them through the functions below. */
     ts_node*    nodes;                  /* slots */
@@ -404,6 +459,25 @@ const wg_prefix* ts_node_allowed(const ts_netmap* nm, const ts_node* n);
 
 /* 1 online, 0 offline, -1 unknown (control did not say). */
 int ts_node_online(const ts_node* n);
+/* Hostinfo.Services peerapi ports of a node (0: none). */
+uint16_t ts_node_peerapi4(const ts_node* n);
+uint16_t ts_node_peerapi6(const ts_node* n);
+
+/* Our own node attributes ("drive:share", "drive:access"): 1 when control granted it. */
+int ts_netmap_self_drive_share(const ts_netmap* nm);
+int ts_netmap_self_drive_access(const ts_netmap* nm);
+
+/* The node whose Addresses contain addr (4 or 16 bytes), or NULL. */
+const ts_node* ts_netmap_find_addr(const ts_netmap* nm, int family, const uint8_t* addr, ts_time now);
+
+/*
+ * Capabilities the peer at `addr` (family 4 or 6) has to this node, from the packet filter:
+ * PeerCapabilityTaildriveSharer, and the Taildrive grant for one share (TS_DRIVE_*).
+ */
+int ts_netmap_peer_has_sharer(const ts_netmap* nm, int family, const uint8_t* addr);
+int ts_netmap_peer_has_drive(const ts_netmap* nm, int family, const uint8_t* addr);
+int ts_netmap_drive_perm(const ts_netmap* nm, int family, const uint8_t* addr, const char* share);
+
 
 /* Whether a node counts as expired at `now` (control's clock where known: see ControlTime), as
  * the expiry manager decides: control said so, or its KeyExpiry is not after `now`. A `now`

@@ -1,5 +1,13 @@
 [
     {
+        "version": "1.2.0",
+        "date": "2026-12-28",
+        "changes": [
+            "Taildrive: share folders from the phone with the other devices of the tailnet over WebDAV (the drive:share node attribute), and open their shares through the local WebDAV view at http://100.100.100.100:8080/ (drive:access).",
+            "The profile page's Taildrive section lists, adds and removes shares and shows the devices whose shares are reachable."
+        ]
+    },
+    {
         "version": "1.1.0",
         "date": "2026-11-09",
         "changes": [

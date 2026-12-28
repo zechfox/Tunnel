@@ -53,7 +53,10 @@ Profile::Profile(const QString& id, QObject* parent) :
         m_rx(0),
         m_tx(0),
         m_handshake(0),
-        m_detailsLoaded(false)
+        m_detailsLoaded(false),
+        m_driveShare(false),
+        m_driveAccess(false),
+        m_drivePort(0)
 {
 }
 
@@ -116,6 +119,17 @@ void Profile::setTunnel(const QVariantMap& data)
             m_tailnet = t;
             emit tailnetChanged();
         }
+        {
+            const bool share = str(data, "drive_share") == QLatin1String("1");
+            const bool access = str(data, "drive_access") == QLatin1String("1");
+            const int port = str(data, "drive_port").toInt();
+            if (share != m_driveShare || access != m_driveAccess || port != m_drivePort) {
+                m_driveShare = share;
+                m_driveAccess = access;
+                m_drivePort = port;
+                emit driveChanged();
+            }
+        }
     }
     const QString was = m_state;
     const QString reason = str(data, "reason");
@@ -128,11 +142,16 @@ void Profile::setTunnel(const QVariantMap& data)
     m_reason = reason;
     m_detail = detail;
     m_holdsDns = dns;
-    if (state == QLatin1String("down") && (!m_tailnet.isEmpty() || !m_nodes.isEmpty())) {
+    if (state == QLatin1String("down") && (!m_tailnet.isEmpty() || !m_nodes.isEmpty() || !m_drivePeers.isEmpty() ||
+            m_driveShare || m_driveAccess || m_drivePort != 0)) {
         m_tailnet.clear();
         m_nodes.clear();
+        m_drivePeers.clear();
+        m_driveShare = m_driveAccess = false;
+        m_drivePort = 0;
         emit tailnetChanged();
         emit nodesChanged();
+        emit driveChanged();
     }
     if (state == QLatin1String("down") && (m_rx != 0 || m_tx != 0 || m_handshake != 0 || !m_endpointNow.isEmpty())) {
         m_rx = 0;
@@ -212,6 +231,46 @@ void Profile::setNodes(const QVariantList& items)
     if (out != m_nodes) {
         m_nodes = out;
         emit nodesChanged();
+    }
+}
+
+void Profile::setDrive(const QVariantMap& reply, const QVariantList& items)
+{
+    QVariantList shares;
+    for (int i = 0; i < items.size(); ++i) {
+        const QVariantMap item = items.at(i).toMap();
+        QVariantMap d;
+        d.insert(QString::fromLatin1("name"), str(item, "name"));
+        d.insert(QString::fromLatin1("path"), str(item, "path"));
+        shares.append(d);
+    }
+    const bool share = str(reply, "drive_share") == QLatin1String("1");
+    const bool access = str(reply, "drive_access") == QLatin1String("1");
+    const int port = str(reply, "drive_port").toInt();
+    if (shares != m_driveShares || share != m_driveShare || access != m_driveAccess || port != m_drivePort) {
+        m_driveShares = shares;
+        m_driveShare = share;
+        m_driveAccess = access;
+        m_drivePort = port;
+        emit driveChanged();
+    }
+}
+
+void Profile::setDrivePeers(const QVariantList& items)
+{
+    QVariantList out;
+    for (int i = 0; i < items.size(); ++i) {
+        const QVariantMap item = items.at(i).toMap();
+        QVariantMap p;
+        p.insert(QString::fromLatin1("name"), str(item, "name"));
+        p.insert(QString::fromLatin1("address"), str(item, "address"));
+        p.insert(QString::fromLatin1("port"), str(item, "port").toInt());
+        p.insert(QString::fromLatin1("url"), str(item, "url"));
+        out.append(p);
+    }
+    if (out != m_drivePeers) {
+        m_drivePeers = out;
+        emit driveChanged();
     }
 }
 
@@ -312,6 +371,30 @@ void ProfileList::onReplied(int id, const QString& cmd, const QVariantMap& reply
         if (p) {
             // The tunnel is not up (errno 5): no netmap, no nodes.
             p->setNodes(code == 0 ? items : QVariantList());
+        }
+        return;
+    }
+    if (m_driveRequests.contains(id)) {
+        Profile* p = profile(m_driveRequests.take(id));
+        if (p && code == 0) {
+            p->setDrive(reply, items);
+        }
+        return;
+    }
+    if (m_drivePeerRequests.contains(id)) {
+        Profile* p = profile(m_drivePeerRequests.take(id));
+        if (p) {
+            p->setDrivePeers(code == 0 ? items : QVariantList());
+        }
+        return;
+    }
+    if (m_driveCommands.contains(id)) {
+        const QString profileId = m_driveCommands.take(id);
+        if (code != 0) {
+            emit failed(cmd, code, error);
+        } else {
+            loadDrive(profileId);
+            loadDrivePeers(profileId);
         }
         return;
     }
@@ -646,6 +729,49 @@ void ProfileList::loadNodes(const QString& id)
     const int request = m_client->send(QString::fromLatin1("tailscale.nodes"), args);
     if (request > 0) {
         m_nodeRequests.insert(request, id);
+    }
+}
+
+void ProfileList::loadDrive(const QString& id)
+{
+    QVariantMap args;
+    args.insert(QString::fromLatin1("profile"), id);
+    const int request = m_client->send(QString::fromLatin1("tailscale.drive.get"), args);
+    if (request > 0) {
+        m_driveRequests.insert(request, id);
+    }
+}
+
+void ProfileList::addDriveShare(const QString& id, const QString& name, const QString& path)
+{
+    QVariantMap args;
+    args.insert(QString::fromLatin1("profile"), id);
+    args.insert(QString::fromLatin1("name"), name);
+    args.insert(QString::fromLatin1("path"), path);
+    const int request = m_client->send(QString::fromLatin1("tailscale.drive.add"), args);
+    if (request > 0) {
+        m_driveCommands.insert(request, id);
+    }
+}
+
+void ProfileList::removeDriveShare(const QString& id, const QString& name)
+{
+    QVariantMap args;
+    args.insert(QString::fromLatin1("profile"), id);
+    args.insert(QString::fromLatin1("name"), name);
+    const int request = m_client->send(QString::fromLatin1("tailscale.drive.remove"), args);
+    if (request > 0) {
+        m_driveCommands.insert(request, id);
+    }
+}
+
+void ProfileList::loadDrivePeers(const QString& id)
+{
+    QVariantMap args;
+    args.insert(QString::fromLatin1("profile"), id);
+    const int request = m_client->send(QString::fromLatin1("tailscale.drive.peers"), args);
+    if (request > 0) {
+        m_drivePeerRequests.insert(request, id);
     }
 }
 
