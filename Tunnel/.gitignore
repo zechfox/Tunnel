@@ -39,6 +39,9 @@ Makefile.*
 /engine/build/
 /daemon/build/
 
+# Local BB10 cross-toolchain (generated/unpacked, never commit)
+/bb10tool/
+
 # --- Eclipse workspace (lives one level up - never commit one) ---
 .metadata/
 
