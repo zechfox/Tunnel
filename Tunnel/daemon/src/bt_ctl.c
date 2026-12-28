@@ -917,6 +917,126 @@ static void cmd_tailscale_drive_peers(client* c)
     reply_ok(c, &w);
 }
 
+/* Taildrop (docs/TAILSCALE.md, section 11d): status, nodes to send to, sending a file. */
+static void cmd_tailscale_drop_get(client* c)
+{
+    const char* cmd = req.kv[0].val;
+    bt_meta m;
+    const char* id = arg_profile(c, cmd, &m);
+    bt_tunnel* t;
+    bt_ts* ts;
+    bt_writer w;
+    char dir[BT_TAILDROP_DIR_MAX + 1] = "";
+
+    if (!id) return;
+    if (!is_tailscale(&m)) {
+        reply_err(c, cmd, BT_ERR_REQUEST, "not a Tailscale profile", 0);
+        return;
+    }
+    t = bt_tunnel_find(id);
+    ts = t ? bt_tunnel_ts(t) : NULL;
+    if (!ts) {
+        reply_err(c, cmd, BT_ERR_BUSY, "the tunnel is not up: no tailnet", 0);
+        return;
+    }
+    bt_ts_drop_dir(ts, dir, sizeof(dir));
+    begin(&w, "reply", cmd);
+    bt_put(&w, "profile", id);
+    bt_put(&w, "file_sharing", bt_ts_drop_file_sharing(ts) ? "1" : "0");
+    if (dir[0]) bt_put(&w, "dir", dir);
+    bt_put_u64(&w, "min_free", bt_ts_drop_min_free(ts));
+    bt_put_u64(&w, "targets", bt_ts_drop_target_count(ts));
+    bt_put_u64(&w, "sending", bt_ts_drop_sending(ts));
+    bt_put_u64(&w, "receiving", bt_ts_drop_receiving(ts));
+    reply_ok(c, &w);
+}
+
+static void cmd_tailscale_drop_targets(client* c)
+{
+    const char* cmd = req.kv[0].val;
+    bt_meta m;
+    const char* id = arg_profile(c, cmd, &m);
+    bt_tunnel* t;
+    bt_ts* ts;
+    bt_writer w;
+    size_t i, n;
+
+    if (!id) return;
+    if (!is_tailscale(&m)) {
+        reply_err(c, cmd, BT_ERR_REQUEST, "not a Tailscale profile", 0);
+        return;
+    }
+    t = bt_tunnel_find(id);
+    ts = t ? bt_tunnel_ts(t) : NULL;
+    if (!ts) {
+        reply_err(c, cmd, BT_ERR_BUSY, "the tunnel is not up: no tailnet", 0);
+        return;
+    }
+    n = bt_ts_drop_target_count(ts);
+    for (i = 0; i < n; i++) {
+        begin(&w, "item", "target");
+        bt_put(&w, "profile", id);
+        bt_ts_drop_target_put(ts, i, &w);
+        send_block(c, &w);
+    }
+    begin(&w, "reply", cmd);
+    bt_put(&w, "profile", id);
+    bt_put_u64(&w, "count", n);
+    reply_ok(c, &w);
+}
+
+static void cmd_tailscale_drop_send(client* c)
+{
+    const char* cmd = req.kv[0].val;
+    bt_meta m;
+    const char* id = arg_profile(c, cmd, &m);
+    bt_tunnel* t;
+    bt_ts* ts;
+    bt_writer w;
+    const char* path = bt_get(&req, "file");
+    const char* target = bt_get(&req, "to");
+    char err[256] = "";
+    struct stat st;
+
+    if (!id) return;
+    if (!is_tailscale(&m)) {
+        reply_err(c, cmd, BT_ERR_REQUEST, "not a Tailscale profile", 0);
+        return;
+    }
+    if (!path && !(path = bt_get(&req, "path"))) {
+        reply_err(c, cmd, BT_ERR_REQUEST, "file= is required", 0);
+        return;
+    }
+    if (!target && !(target = bt_get(&req, "target"))) {
+        reply_err(c, cmd, BT_ERR_REQUEST, "to= is required", 0);
+        return;
+    }
+    t = bt_tunnel_find(id);
+    ts = t ? bt_tunnel_ts(t) : NULL;
+    if (!ts) {
+        reply_err(c, cmd, BT_ERR_BUSY, "the tunnel is not up: no tailnet", 0);
+        return;
+    }
+    if (stat(path, &st) < 0 || !S_ISREG(st.st_mode)) {
+        snprintf(err, sizeof(err), "%s: not a regular file", path);
+        reply_err(c, cmd, BT_ERR_REQUEST, err, 0);
+        return;
+    }
+    if (!bt_ts_drop_send(ts, target, path, err, sizeof(err))) {
+        reply_err(c, cmd, BT_ERR_REQUEST, err[0] ? err : "cannot send the file", 0);
+        return;
+    }
+    begin(&w, "reply", cmd);
+    bt_put(&w, "profile", id);
+    bt_put(&w, "to", target);
+    {
+        const char* base = strrchr(path, '/');
+        bt_put(&w, "name", base ? base + 1 : path);
+    }
+    bt_put_u64(&w, "size", (uint64_t)st.st_size);
+    reply_ok(c, &w);
+}
+
 static void cmd_status(client* c)
 {
     bt_writer w;
@@ -1086,6 +1206,12 @@ static void handle(client* c)
         { "tailscale.drive.add", cmd_tailscale_drive_add },
         { "tailscale.drive.remove", cmd_tailscale_drive_remove },
         { "tailscale.drive.peers", cmd_tailscale_drive_peers },
+        { "tailscale.taildrop.get", cmd_tailscale_drop_get },
+        { "tailscale.taildrop.targets", cmd_tailscale_drop_targets },
+        { "tailscale.taildrop.send", cmd_tailscale_drop_send },
+        { "tailscale.drop.get", cmd_tailscale_drop_get },
+        { "tailscale.drop.targets", cmd_tailscale_drop_targets },
+        { "tailscale.drop.send", cmd_tailscale_drop_send },
         { "status", cmd_status },
         { "watch", cmd_watch },
         { "settings.get", cmd_settings_get },
@@ -1299,6 +1425,23 @@ void bt_ctl_event_profile(const char* id, const char* action)
     bt_put(&w, "event", "profile");
     bt_put(&w, "profile", id);
     bt_put(&w, "action", action);
+    broadcast(&w, 0);
+}
+
+void bt_ctl_event_taildrop(const bt_taildrop_event* ev)
+{
+    bt_writer w;
+
+    if (!ev) return;
+    bt_writer_init(&w, evbuf, sizeof(evbuf));
+    bt_put(&w, "event", "taildrop");
+    bt_put(&w, "profile", ev->profile ? ev->profile : "");
+    bt_put(&w, "action", ev->action ? ev->action : "");
+    bt_put(&w, "name", ev->name ? ev->name : "");
+    if (ev->path && ev->path[0]) bt_put(&w, "path", ev->path);
+    if (ev->peer && ev->peer[0]) bt_put(&w, "peer", ev->peer);
+    bt_put_u64(&w, "size", ev->size);
+    if (ev->error && ev->error[0]) bt_put(&w, "error", ev->error);
     broadcast(&w, 0);
 }
 

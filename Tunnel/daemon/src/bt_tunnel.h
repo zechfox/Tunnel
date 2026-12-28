@@ -30,6 +30,7 @@
 #include "bt_plat.h"
 #include "bt_proto.h"
 #include "bt_store.h"
+#include "bt_taildrop.h"
 
 #define BT_TUNNELS_MAX      4
 #define BT_TS_MARGIN_SEC    600         /* the handshake timestamp ceiling runs this far ahead */
@@ -49,6 +50,7 @@ typedef struct bt_tunnel bt_tunnel;
 typedef struct {
     void (*changed)(bt_tunnel* t);      /* state or reason changed: tell the clients */
     void (*applied)(void);              /* routes or DNS changed: rewrite the crash journal */
+    void (*taildrop)(const bt_taildrop_event* ev);   /* a file arrived / was sent (section 11d) */
 } bt_tunnel_hooks;
 
 /* The monotonic clock and the wall clock (with the test offset) the whole daemon uses. */

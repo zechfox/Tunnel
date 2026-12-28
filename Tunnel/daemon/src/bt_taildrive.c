@@ -7,6 +7,7 @@
 
 #include "bt_taildrive.h"
 #include "bt_log.h"
+#include "bt_taildrop.h"
 #include "ts_netmap.h"
 #include "wg_crypto.h"
 
@@ -54,6 +55,9 @@
 #define TD_MSS              1200
 #define TD_RTO_NS           (250ULL * 1000000)
 #define TD_RTO_MAX          8
+#define TD_SEND_MAX         4           /* outgoing Taildrop PUTs at once */
+#define TD_SEND_TIMEOUT_NS  (120ULL * SEC)
+#define TD_CHUNK_MAX        1024
 
 typedef struct {
     char    method[16];
@@ -76,7 +80,7 @@ typedef struct {
 } http_req;
 
 enum { RB_NONE = 0, RB_MEM, RB_FILE };
-enum { BK_NONE = 0, BK_DISCARD, BK_MEM, BK_PUT, BK_PROXY };
+enum { BK_NONE = 0, BK_DISCARD, BK_MEM, BK_PUT, BK_PROXY, BK_TD };
 enum { PS_NONE = 0, PS_CONNECT, PS_SEND, PS_READ, PS_PROP_BUF };
 enum { TS_FREE = 0, TS_SYN_RCVD, TS_ESTABLISHED, TS_FIN_WAIT, TS_CLOSE_WAIT, TS_CLOSING };
 
@@ -101,6 +105,13 @@ typedef struct td_conn {
     char          put_dst[BT_DRIVE_PATH_MAX * 2 + 64];
     char          put_tmp[BT_DRIVE_PATH_MAX * 2 + 96];
     int           req_complete;
+    /* Taildrop: PUT /v0/put/<name>, streamed into td_recv (known length or chunked). */
+    int           is_taildrop;
+    bt_taildrop_recv td_recv;
+    int           td_chunked;
+    int           td_chunk_state;       /* 0 size line, 1 data, 2 CRLF after data, 3 trailers */
+    size_t        td_chunk_left;
+    char          peer_name[TS_NODE_NAME_MAX + 1];
     char          share[BT_DRIVE_NAME_MAX + 1];
     char          rel[BT_DRIVE_PATH_MAX + 64];
     int           perm;
@@ -154,18 +165,40 @@ typedef struct td_listener {
     uint16_t port;
 } td_listener;
 
+typedef struct td_send {
+    int      used;
+    int      fd;                        /* -1 when none */
+    int      state;                     /* 0 connecting, 1 sending, 2 reading response */
+    int      file_fd;                   /* -1 when none */
+    char     peer[TS_NODE_NAME_MAX + 1];
+    char     name[BT_TAILDROP_NAME_MAX + 1];
+    char     path[BT_TAILDROP_DIR_MAX + BT_TAILDROP_NAME_MAX + 64];
+    char     err[96];
+    char     hdr[2048];
+    size_t   hdr_len, hdr_off;
+    uint64_t file_size, file_left;
+    char     buf[8192];
+    size_t   buf_len, buf_off;
+    char     resp[1024];
+    size_t   resp_len;
+    int      status;
+    uint64_t last_activity;
+} td_send;
+
 struct bt_drive {
     bt_store*      store;
     char           id[BT_ID_LEN + 1];
     char           tag[32];
     bt_drive_io_hooks io;
     const ts_netmap* nm;
+    bt_taildrop_cfg td_cfg;
 
     bt_drive_share shares[BT_DRIVE_SHARES_MAX];
     size_t         n_shares;
 
     td_listener    l4, l6;
     td_conn        conns[CONNS_MAX];
+    td_send        sends[TD_SEND_MAX];
     uint16_t       seq_id;
 };
 
@@ -829,6 +862,7 @@ static td_conn* conn_by_fd(bt_drive* d, int fd)
 static void conn_close(td_conn* c)
 {
     if (!c->used) return;
+    if (c->is_taildrop) bt_taildrop_recv_abort(&c->td_recv);
     if (c->fd >= 0) close(c->fd);
     if (c->put_fd >= 0) close(c->put_fd);
     if (c->put_tmp[0]) unlink(c->put_tmp);
@@ -841,6 +875,7 @@ static void conn_close(td_conn* c)
     free(c->resp_mem);
     memset(c, 0, sizeof(*c));
     c->fd = c->put_fd = c->resp_file = c->proxy_fd = -1;
+    c->td_recv.fd = -1;
 }
 
 /* `out` allocation is lazily done at conn init; keep the io inaccessible marker out of the struct. */
@@ -849,6 +884,7 @@ static int conn_init(td_conn* c, int kind)
     memset(c, 0, sizeof(*c));
     c->kind = kind;
     c->fd = c->put_fd = c->resp_file = c->proxy_fd = -1;
+    c->td_recv.fd = -1;
     c->out = (char*)malloc(OUT_CAP);
     if (!c->out) return 0;
     c->used = 1;
@@ -1939,8 +1975,27 @@ static int host_valid_for_conn(bt_drive* d, td_conn* c, const ts_netmap* nm)
     return 0;
 }
 
-/* Validate a server request's source, Host and the path's share permissions. Returns 1 when it
- * may go on; otherwise an error response has been queued. */
+/* Origin / Referer anywhere in the request headers, whatever the case (a browser sends them;
+ * Tailscale's own client does not). */
+static int headers_have_origin(const char* h)
+{
+    const char* p = h;
+    while (p && *p) {
+        const char* eol = strstr(p, "\r\n");
+        if (ci_prefix(p, "Origin:") || ci_prefix(p, "Referer:")) return 1;
+        if (!eol) break;
+        p = eol + 2;
+    }
+    return 0;
+}
+
+static int taildrop_path(const char* path)
+{
+    return strcmp(path, "/v0/put") == 0 || strncmp(path, "/v0/put/", 8) == 0;
+}
+
+/* Validate a server request's source, Host and the path's permissions. Returns 1 when it may go
+ * on; otherwise an error response has been queued. */
 static int server_authorize(bt_drive* d, td_conn* c)
 {
     const ts_netmap* nm = d->nm;
@@ -1960,9 +2015,25 @@ static int server_authorize(bt_drive* d, td_conn* c)
         conn_fail(c, 403, "unexpected Host");
         return 0;
     }
-    if (c->req.headers_len && (strstr(c->req.headers, "Origin:") || strstr(c->req.headers, "Referer:"))) {
+    if (c->req.headers_len && headers_have_origin(c->req.headers)) {
         conn_fail(c, 403, "unexpected origin");
         return 0;
+    }
+    /* Taildrop: PUT (and GET hashes, which we do not do) under /v0/put/. */
+    if (taildrop_path(c->req.path)) {
+        char disp[TS_NODE_NAME_MAX + 1];
+        c->is_taildrop = 1;
+        if (!ts_netmap_self_file_sharing(nm)) {
+            conn_fail(c, 403, "Taildrop disabled");
+            return 0;
+        }
+        if (!ts_netmap_peer_can_put_file(nm, c->src_family, c->src_addr)) {
+            conn_fail(c, 403, "Taildrop not permitted");
+            return 0;
+        }
+        ts_node_display_name(nm, peer, disp, sizeof(disp));
+        snprintf(c->peer_name, sizeof(c->peer_name), "%s", disp[0] ? disp : "peer");
+        return 1;
     }
     if (!ts_netmap_self_drive_share(nm)) {
         conn_fail(c, 404, "taildrive not enabled");
@@ -2760,6 +2831,214 @@ static int server_put_begin(bt_drive* d, td_conn* c)
     return 0;
 }
 
+/* --------------------------------------------------------------------- Taildrop: receive */
+
+static size_t taildrop_receiving_count(const bt_drive* d)
+{
+    int i;
+    size_t n = 0;
+    if (!d) return 0;
+    for (i = 0; i < CONNS_MAX; i++) {
+        const td_conn* c = &d->conns[i];
+        if (c->used && c->is_taildrop && c->td_recv.fd >= 0) n++;
+    }
+    return n;
+}
+
+static size_t taildrop_sending_count(const bt_drive* d)
+{
+    int i;
+    size_t n = 0;
+    if (!d) return 0;
+    for (i = 0; i < TD_SEND_MAX; i++)
+        if (d->sends[i].used) n++;
+    return n;
+}
+
+static void taildrop_finish(bt_drive* d, td_conn* c)
+{
+    char final[BT_TAILDROP_NAME_MAX + 1] = "", err[96] = "";
+    int st = 0;
+
+    if (c->req_complete || c->resp_started || c->failed) return;
+    if (!bt_taildrop_recv_finish(&c->td_recv, &d->td_cfg, final, sizeof(final), &st, err, sizeof(err))) {
+        c->req_complete = 1;
+        conn_fail(c, st ? st : 500, err[0] ? err : "cannot save the file");
+        return;
+    }
+    c->req_complete = 1;
+    BT_I("%s: taildrop received %s (%llu bytes) from %s", d->tag, final,
+         (unsigned long long)c->td_recv.written, c->peer_name);
+    conn_respond_mem(c, 200, "application/json", NULL, "{}\n", 3, 0);
+    if (d->io.taildrop_event) {
+        char path[BT_TAILDROP_DIR_MAX + BT_TAILDROP_NAME_MAX + 32];
+        bt_taildrop_event ev;
+        snprintf(path, sizeof(path), "%s/%s", d->td_cfg.dir, final);
+        memset(&ev, 0, sizeof(ev));
+        ev.profile = d->id;
+        ev.action = "received";
+        ev.name = final;
+        ev.path = path;
+        ev.peer = c->peer_name;
+        ev.size = c->td_recv.written;
+        d->io.taildrop_event(d->io.ctx, &ev);
+    }
+}
+
+static void taildrop_body_fail(bt_drive* d, td_conn* c, int st, const char* err)
+{
+    (void)d;
+    bt_taildrop_recv_abort(&c->td_recv);
+    c->req_complete = 1;
+    conn_fail(c, st ? st : 500, err[0] ? err : "cannot write the file");
+}
+
+/* Consumes body bytes already in c->in: Content-Length or chunked. */
+static void taildrop_body_drive(bt_drive* d, td_conn* c)
+{
+    int st = 0;
+    char err[96] = "";
+
+    if (!c->td_chunked) {
+        while (c->body_left > 0 && c->in_len > 0) {
+            size_t n = c->in_len < c->body_left ? c->in_len : c->body_left;
+            if (!bt_taildrop_recv_write(&c->td_recv, &d->td_cfg, c->in, n, &st, err, sizeof(err))) {
+                taildrop_body_fail(d, c, st, err);
+                return;
+            }
+            conn_remove_in(c, n);
+            c->body_left -= n;
+        }
+        if (c->body_left == 0) taildrop_finish(d, c);
+        return;
+    }
+    for (;;) {
+        if (c->td_chunk_state == 0) {
+            size_t i = 0, v = 0;
+            int nd = 0;
+            while (i < c->in_len && c->in[i] != '\r' && c->in[i] != ';' && nd < 16) {
+                int h = hexv((unsigned char)c->in[i]);
+                if (h < 0) {
+                    taildrop_body_fail(d, c, 400, "bad chunked body");
+                    return;
+                }
+                v = (v << 4) | (unsigned)h;
+                nd++;
+                i++;
+            }
+            if (nd == 0) {
+                if (c->in_len > TD_CHUNK_MAX) {
+                    taildrop_body_fail(d, c, 400, "bad chunked body");
+                } else if (c->in_len > 0 && strchr("\r;", c->in[0]) == NULL) {
+                    taildrop_body_fail(d, c, 400, "bad chunked body");
+                }
+                return;
+            }
+            while (i < c->in_len && c->in[i] != '\r') i++;
+            if (i + 1 >= c->in_len) {
+                if (c->in_len > TD_CHUNK_MAX) taildrop_body_fail(d, c, 400, "bad chunked body");
+                return;
+            }
+            if (c->in[i] != '\r' || c->in[i + 1] != '\n') {
+                taildrop_body_fail(d, c, 400, "bad chunked body");
+                return;
+            }
+            conn_remove_in(c, i + 2);
+            if (v == 0) {
+                c->td_chunk_state = 3;
+                continue;
+            }
+            if (!bt_taildrop_space_ok(&d->td_cfg, (uint64_t)v, &st, err, sizeof(err))) {
+                taildrop_body_fail(d, c, st, err);
+                return;
+            }
+            c->td_chunk_left = v;
+            c->td_chunk_state = 1;
+            continue;
+        }
+        if (c->td_chunk_state == 1) {
+            size_t n;
+            if (c->td_chunk_left == 0) {
+                c->td_chunk_state = 2;
+                continue;
+            }
+            if (!c->in_len) return;
+            n = c->in_len < c->td_chunk_left ? c->in_len : c->td_chunk_left;
+            if (!bt_taildrop_recv_write(&c->td_recv, &d->td_cfg, c->in, n, &st, err, sizeof(err))) {
+                taildrop_body_fail(d, c, st, err);
+                return;
+            }
+            conn_remove_in(c, n);
+            c->td_chunk_left -= n;
+            continue;
+        }
+        if (c->td_chunk_state == 2) {
+            if (c->in_len < 2) return;
+            if (c->in[0] != '\r' || c->in[1] != '\n') {
+                taildrop_body_fail(d, c, 400, "bad chunked body");
+                return;
+            }
+            conn_remove_in(c, 2);
+            c->td_chunk_state = 0;
+            continue;
+        }
+        /* trailers up to the empty line */
+        {
+            size_t i;
+            if (c->in_len < 2) return;
+            if (c->in[0] == '\r' && c->in[1] == '\n') {
+                conn_remove_in(c, 2);
+                taildrop_finish(d, c);
+                return;
+            }
+            for (i = 0; i + 1 < c->in_len; i++) {
+                if (c->in[i] == '\r' && c->in[i + 1] == '\n') break;
+            }
+            if (i + 1 >= c->in_len) {
+                if (c->in_len > TD_CHUNK_MAX) taildrop_body_fail(d, c, 400, "bad chunked body");
+                return;
+            }
+            conn_remove_in(c, i + 2);
+        }
+    }
+}
+
+static void server_taildrop_begin(bt_drive* d, td_conn* c)
+{
+    const char* p = c->req.path;
+    const char* name = NULL;
+    long long cl = c->req.content_length;
+    int st = 0;
+    char err[128] = "";
+    bt_taildrop_recv r;
+
+    if (!ci_equal(c->req.method, "PUT")) {
+        conn_fail(c, 405, "method not allowed");
+        return;
+    }
+    if (strncmp(p, "/v0/put/", 8) == 0) name = p + 8;
+    if (!name || !name[0] || !bt_taildrop_name_valid(name, strlen(name))) {
+        conn_fail(c, 400, "invalid filename");
+        return;
+    }
+    if (cl < 0 && !c->req.chunked) cl = 0;
+    if (taildrop_receiving_count(d) >= BT_TAILDROP_RECV_MAX) {
+        conn_fail(c, 503, "too many transfers at once");
+        return;
+    }
+    if (!bt_taildrop_recv_begin(&d->td_cfg, name, c->req.chunked ? -1 : cl, &r, &st, err, sizeof(err))) {
+        conn_fail(c, st ? st : 500, err);
+        return;
+    }
+    c->td_recv = r;
+    c->td_chunked = c->req.chunked;
+    c->td_chunk_state = 0;
+    c->td_chunk_left = 0;
+    c->body_mode = BK_TD;
+    c->body_left = c->req.chunked || cl < 0 ? 0 : (size_t)cl;
+    if (c->req.expect_continue && (c->req.chunked || cl > 0)) out_append(c, "HTTP/1.1 100 Continue\r\n\r\n", 25);
+}
+
 static void conn_request_complete(bt_drive* d, td_conn* c)
 {
     c->req_complete = 1;
@@ -2779,6 +3058,10 @@ static void server_request_begin(bt_drive* d, td_conn* c)
     long long cl = c->req.content_length;
 
     if (!server_authorize(d, c)) return;
+    if (c->is_taildrop) {
+        server_taildrop_begin(d, c);
+        return;
+    }
     if (c->req.chunked) {
         conn_fail(c, 501, "chunked bodies not supported");
         return;
@@ -2957,6 +3240,10 @@ static void conn_drive(bt_drive* d, td_conn* c)
             if (c->failed || c->resp_started) break;
         }
         if (!c->head_done) break;
+        if (c->is_taildrop && !c->req_complete && !c->failed && !c->resp_started) {
+            taildrop_body_drive(d, c);
+            break;
+        }
 
         if (c->body_left > 0 && c->in_len > 0) {
             size_t n = c->in_len < c->body_left ? c->in_len : c->body_left;
@@ -3446,7 +3733,26 @@ bt_drive* bt_drive_new(bt_store* store, const char* id, const char* tag, const b
     if (io) d->io = *io;
     for (i = 0; i < CONNS_MAX; i++) {
         d->conns[i].fd = d->conns[i].put_fd = d->conns[i].resp_file = d->conns[i].proxy_fd = -1;
+        d->conns[i].td_recv.fd = -1;
     }
+    for (i = 0; i < TD_SEND_MAX; i++) {
+        d->sends[i].fd = d->sends[i].file_fd = -1;
+    }
+    bt_taildrop_get_config(&d->td_cfg);
+    if (io && io->taildrop_dir && io->taildrop_dir[0]) {
+        snprintf(d->td_cfg.dir, sizeof(d->td_cfg.dir), "%s", io->taildrop_dir);
+        /* Zeroed hooks mean "not set": only an explicit non-zero or negative pair changes the owner. */
+        if (io->taildrop_uid != 0 || io->taildrop_gid != 0) {
+            d->td_cfg.uid = io->taildrop_uid;
+            d->td_cfg.gid = io->taildrop_gid;
+        }
+    } else if (io && (io->taildrop_uid != 0 || io->taildrop_gid != 0)) {
+        d->td_cfg.uid = io->taildrop_uid;
+        d->td_cfg.gid = io->taildrop_gid;
+    }
+    if (io && io->taildrop_min_free) d->td_cfg.min_free = io->taildrop_min_free;
+    if (!d->td_cfg.dir[0]) snprintf(d->td_cfg.dir, sizeof(d->td_cfg.dir), "%s", BT_TAILDROP_DIR_DEFAULT);
+    if (!d->td_cfg.min_free) d->td_cfg.min_free = BT_TAILDROP_MIN_FREE_DEFAULT;
     if (!listener_open(&d->l4, 4, 0)) {
         /* no IPv4 listener: still try IPv6 on its own */
         d->l4.fd = -1;
@@ -3459,12 +3765,43 @@ bt_drive* bt_drive_new(bt_store* store, const char* id, const char* tag, const b
     return d;
 }
 
+static void send_close(bt_drive* d, td_send* s, const char* err)
+{
+    int report = s->used && err && err[0] && !s->err[0];
+    char peer[sizeof(s->peer)], name[sizeof(s->name)], path[sizeof(s->path)], e[sizeof(s->err)];
+
+    if (report) {
+        snprintf(peer, sizeof(peer), "%s", s->peer);
+        snprintf(name, sizeof(name), "%s", s->name);
+        snprintf(path, sizeof(path), "%s", s->path);
+        snprintf(e, sizeof(e), "%s", err);
+    }
+    if (s->fd >= 0) close(s->fd);
+    if (s->file_fd >= 0) close(s->file_fd);
+    s->fd = s->file_fd = -1;
+    s->used = 0;
+    if (report && d->io.taildrop_event) {
+        bt_taildrop_event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.profile = d->id;
+        ev.action = "failed";
+        ev.name = name;
+        ev.path = path;
+        ev.peer = peer;
+        ev.size = s->file_size;
+        ev.error = e;
+        d->io.taildrop_event(d->io.ctx, &ev);
+    }
+}
+
 void bt_drive_free(bt_drive* d)
 {
     int i;
     if (!d) return;
     for (i = 0; i < CONNS_MAX; i++)
         if (d->conns[i].used) conn_close(&d->conns[i]);
+    for (i = 0; i < TD_SEND_MAX; i++)
+        if (d->sends[i].used) send_close(d, &d->sends[i], NULL);
     listener_close(&d->l4);
     listener_close(&d->l6);
     free(d);
@@ -3517,6 +3854,11 @@ static void server_read(bt_drive* d, td_conn* c, uint64_t now)
             }
             if (c->resp_started) break;     /* one request per connection: Connection: close */
         } else if (n == 0) {
+            if (c->is_taildrop && !c->req_complete) {
+                bt_taildrop_recv_abort(&c->td_recv);
+                conn_close(c);
+                return;
+            }
             if (!c->resp_started && c->in_len == 0) conn_close(c);
             else {
                 c->close_after = 1;
@@ -3623,6 +3965,419 @@ static void local_poll_prepare(td_conn* c, struct pollfd* out, int* n, int cap, 
     (void)owner;
 }
 
+/* --------------------------------------------------------------------- Taildrop: targets & send */
+
+static uint64_t td_mono_now(void)
+{
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * SEC + (uint64_t)ts.tv_nsec;
+}
+
+static void node_disp(const ts_netmap* nm, const ts_node* node, char* out, size_t cap)
+{
+    ts_node_display_name(nm, node, out, cap);
+    if (!out[0]) snprintf(out, cap, "peer-%lld", (long long)node->id);
+}
+
+/* A peer's peerapi target for Taildrop: IPv4 when both have one, else IPv6. */
+static int node_drop_target(const ts_netmap* nm, const ts_node* node, int* out_family,
+                            uint8_t out_addr[16], uint16_t* out_port)
+{
+    const wg_prefix* a;
+    size_t j;
+
+    if (!nm || !node || !ts_netmap_can_send_file_to(nm, node)) return 0;
+    a = ts_node_addrs(nm, node);
+    for (j = 0; j < node->n_addrs; j++) {
+        if (a[j].family == 4 && ts_node_peerapi4(node) && self_has_family(nm, 4)) {
+            *out_family = 4;
+            memset(out_addr, 0, 16);
+            memcpy(out_addr, a[j].addr, 4);
+            *out_port = ts_node_peerapi4(node);
+            return 1;
+        }
+    }
+    for (j = 0; j < node->n_addrs; j++) {
+        if (a[j].family == 6 && ts_node_peerapi6(node) && self_has_family(nm, 6)) {
+            *out_family = 6;
+            memcpy(out_addr, a[j].addr, 16);
+            *out_port = ts_node_peerapi6(node);
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static const ts_node* find_drop_target(bt_drive* d, const char* target, int* fam, uint8_t addr[16],
+                                       uint16_t* port, char* disp, size_t dispcap)
+{
+    const ts_netmap* nm = d->nm;
+    size_t i, n;
+    char idtext[32];
+
+    if (!nm || !nm->has_self || !target || !target[0]) return NULL;
+    if (!ts_netmap_self_file_sharing(nm)) return NULL;
+    n = ts_netmap_count(nm);
+    for (i = 0; i < n; i++) {
+        const ts_node* node = ts_netmap_at(nm, i);
+        char name[TS_NODE_NAME_MAX + 1];
+        const wg_prefix* a = ts_node_addrs(nm, node);
+        int match = 0;
+        size_t j;
+        uint16_t p = 0;
+        int f = 0;
+        uint8_t ad[16];
+
+        node_disp(nm, node, name, sizeof(name));
+        if (strcmp(name, target) == 0) match = 1;
+        snprintf(idtext, sizeof(idtext), "%lld", (long long)node->id);
+        if (!match && strcmp(idtext, target) == 0) match = 1;
+        for (j = 0; !match && j < node->n_addrs; j++) {
+            char t[INET6_ADDRSTRLEN];
+            if (!a[j].family) continue;
+            inet_ntop(a[j].family == 6 ? AF_INET6 : AF_INET, a[j].addr, t, sizeof(t));
+            if (strcmp(t, target) == 0) match = 1;
+        }
+        if (!match) continue;
+        if (!node_drop_target(nm, node, &f, ad, &p)) continue;
+        *fam = f;
+        memset(addr, 0, 16);
+        memcpy(addr, ad, f == 4 ? 4 : 16);
+        *port = p;
+        if (disp && dispcap) snprintf(disp, dispcap, "%s", name);
+        return node;
+    }
+    return NULL;
+}
+
+size_t bt_drive_drop_target_count(const bt_drive* d)
+{
+    const ts_netmap* nm;
+    size_t i, n, count = 0;
+    if (!d || !d->nm) return 0;
+    nm = d->nm;
+    if (!nm->has_self || !ts_netmap_self_file_sharing(nm)) return 0;
+    n = ts_netmap_count(nm);
+    for (i = 0; i < n; i++) {
+        const ts_node* node = ts_netmap_at(nm, i);
+        int fam = 0;
+        uint8_t a[16];
+        uint16_t p = 0;
+        if (node_drop_target(nm, node, &fam, a, &p)) count++;
+    }
+    return count;
+}
+
+void bt_drive_drop_target_put(const bt_drive* d, size_t idx, bt_writer* w)
+{
+    const ts_netmap* nm;
+    size_t i, n, count = 0;
+    if (!d || !d->nm || !w) return;
+    nm = d->nm;
+    if (!nm->has_self || !ts_netmap_self_file_sharing(nm)) return;
+    n = ts_netmap_count(nm);
+    for (i = 0; i < n; i++) {
+        const ts_node* node = ts_netmap_at(nm, i);
+        char name[TS_NODE_NAME_MAX + 1], ip[INET6_ADDRSTRLEN];
+        int fam = 0, online;
+        uint8_t a[16];
+        uint16_t p = 0;
+        if (!node_drop_target(nm, node, &fam, a, &p)) continue;
+        if (count++ != idx) continue;
+        node_disp(nm, node, name, sizeof(name));
+        inet_ntop(fam == 6 ? AF_INET6 : AF_INET, a, ip, sizeof(ip));
+        online = ts_node_online(node);
+        bt_put(w, "name", name);
+        bt_put(w, "address", ip);
+        bt_put_u64(w, "port", p);
+        bt_put(w, "online", online < 0 ? "" : online ? "1" : "0");
+        bt_put_i64(w, "node_id", node->id);
+        return;
+    }
+}
+
+static void send_event(bt_drive* d, const td_send* s, const char* action, const char* error)
+{
+    bt_taildrop_event ev;
+    if (!d->io.taildrop_event) return;
+    memset(&ev, 0, sizeof(ev));
+    ev.profile = d->id;
+    ev.action = action;
+    ev.name = s->name;
+    ev.path = s->path;
+    ev.peer = s->peer;
+    ev.size = s->file_size;
+    ev.error = error;
+    d->io.taildrop_event(d->io.ctx, &ev);
+}
+
+static void send_fail(bt_drive* d, td_send* s, const char* err)
+{
+    if (!s->used) return;
+    snprintf(s->err, sizeof(s->err), "%s", err && err[0] ? err : "send failed");
+    if (!s->err[0]) snprintf(s->err, sizeof(s->err), "send failed");
+    if (s->fd >= 0) close(s->fd);
+    if (s->file_fd >= 0) close(s->file_fd);
+    s->fd = s->file_fd = -1;
+    send_event(d, s, "failed", s->err);
+    s->used = 0;
+}
+
+int bt_drive_drop_send(bt_drive* d, const char* target, const char* path, char* err, size_t errlen)
+{
+    const ts_node* node;
+    int fam = 0, i, slot = -1, fd, fl, rc;
+    uint8_t addr[16];
+    uint16_t port = 0;
+    char disp[TS_NODE_NAME_MAX + 1] = "", base[BT_TAILDROP_NAME_MAX + 1], enc[3 * BT_TAILDROP_NAME_MAX + 4];
+    struct stat st;
+    struct sockaddr_storage ss;
+    socklen_t sl;
+    td_send* s;
+
+    if (err && errlen) err[0] = '\0';
+    if (!d || !path || !path[0]) {
+        if (err) snprintf(err, errlen, "file= is required");
+        return 0;
+    }
+    node = find_drop_target(d, target, &fam, addr, &port, disp, sizeof(disp));
+    if (!node) {
+        if (err) snprintf(err, errlen, "no such Taildrop target");
+        return 0;
+    }
+    {
+        const char* slash = strrchr(path, '/');
+        const char* b = slash ? slash + 1 : path;
+        if (!bt_taildrop_name_valid(b, strlen(b))) {
+            if (err) snprintf(err, errlen, "invalid filename");
+            return 0;
+        }
+        snprintf(base, sizeof(base), "%s", b);
+    }
+    if (strlen(path) >= sizeof(d->sends[0].path)) {
+        if (err) snprintf(err, errlen, "path is too long");
+        return 0;
+    }
+    for (i = 0; i < TD_SEND_MAX; i++)
+        if (!d->sends[i].used) { slot = i; break; }
+    if (slot < 0) {
+        if (err) snprintf(err, errlen, "too many outgoing files");
+        return 0;
+    }
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        if (err) snprintf(err, errlen, "%s: %s", path, strerror(errno));
+        return 0;
+    }
+    if (fstat(fd, &st) < 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        if (err) snprintf(err, errlen, "%s is not a regular file", path);
+        return 0;
+    }
+    if (!url_encode_seg(base, strlen(base), enc, sizeof(enc))) {
+        close(fd);
+        if (err) snprintf(err, errlen, "filename is too long");
+        return 0;
+    }
+    s = &d->sends[slot];
+    memset(s, 0, sizeof(*s));
+    s->fd = s->file_fd = -1;
+    s->file_fd = fd;
+    s->file_size = (uint64_t)st.st_size;
+    s->file_left = s->file_size;
+    snprintf(s->peer, sizeof(s->peer), "%s", disp);
+    snprintf(s->name, sizeof(s->name), "%s", base);
+    snprintf(s->path, sizeof(s->path), "%s", path);
+    s->hdr_len = (size_t)snprintf(s->hdr, sizeof(s->hdr),
+        "PUT /v0/put/%s HTTP/1.1\r\nHost: peer\r\nContent-Length: %llu\r\n"
+        "Content-Type: application/octet-stream\r\nUser-Agent: bbtunneld-taildrop\r\nConnection: close\r\n\r\n",
+        enc, (unsigned long long)s->file_size);
+    if (s->hdr_len >= sizeof(s->hdr)) {
+        close(fd);
+        s->file_fd = -1;
+        if (err) snprintf(err, errlen, "request is too large");
+        return 0;
+    }
+    fd = socket(fam == 6 ? AF_INET6 : AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        close(s->file_fd);
+        s->file_fd = -1;
+        if (err) snprintf(err, errlen, "socket: %s", strerror(errno));
+        return 0;
+    }
+    fcntl(fd, F_SETFD, FD_CLOEXEC);
+    fl = fcntl(fd, F_GETFL, 0);
+    if (fl < 0 || fcntl(fd, F_SETFL, fl | O_NONBLOCK) < 0) {
+        close(fd);
+        close(s->file_fd);
+        s->file_fd = -1;
+        if (err) snprintf(err, errlen, "socket: %s", strerror(errno));
+        return 0;
+    }
+    memset(&ss, 0, sizeof(ss));
+    if (fam == 6) {
+        struct sockaddr_in6* sa = (struct sockaddr_in6*)&ss;
+        sa->sin6_family = AF_INET6;
+        sa->sin6_port = htons(port);
+        memcpy(&sa->sin6_addr, addr, 16);
+        sl = (socklen_t)sizeof(*sa);
+    } else {
+        struct sockaddr_in* sa = (struct sockaddr_in*)&ss;
+        sa->sin_family = AF_INET;
+        sa->sin_port = htons(port);
+        memcpy(&sa->sin_addr, addr, 4);
+        sl = (socklen_t)sizeof(*sa);
+    }
+    rc = connect(fd, (struct sockaddr*)&ss, sl);
+    if (rc < 0 && errno != EINPROGRESS && errno != EWOULDBLOCK) {
+        if (err) snprintf(err, errlen, "connect: %s", strerror(errno));
+        close(fd);
+        close(s->file_fd);
+        s->file_fd = -1;
+        return 0;
+    }
+    s->fd = fd;
+    s->used = 1;
+    s->state = rc == 0 ? 1 : 0;
+    s->last_activity = td_mono_now();
+    BT_I("%s: taildrop sending %s (%llu bytes) to %s", d->tag, base,
+         (unsigned long long)s->file_size, disp);
+    return 1;
+}
+
+/* Whether the response in s->resp is whole (headers with Content-Length reached, or no body). */
+static int send_response_done(const td_send* s)
+{
+    const char* hdr_end;
+    const char* p;
+    long long cl = -1;
+
+    if (s->resp_len < 4) return 0;
+    hdr_end = strstr(s->resp, "\r\n\r\n");
+    if (!hdr_end) return 0;
+    if (!s->status) return 0;
+    if (s->status == 204 || s->status == 304 || (s->status >= 100 && s->status < 200)) return 1;
+    p = s->resp;
+    while (p < hdr_end) {
+        const char* eol = strstr(p, "\r\n");
+        if (!eol || eol > hdr_end) break;
+        if ((size_t)(eol - p) > 15 && ci_prefix(p, "Content-Length:")) {
+            char tmp[32];
+            hdr_set(tmp, sizeof(tmp), p + 15, (size_t)(eol - (p + 15)));
+            cl = strtoll(tmp, NULL, 10);
+            break;
+        }
+        p = eol + 2;
+    }
+    if (cl >= 0) return (size_t)(hdr_end + 4 - s->resp) + (size_t)cl <= s->resp_len;
+    return 0;
+}
+
+static void send_io(bt_drive* d, td_send* s, const struct pollfd* pfd, uint64_t now)
+{
+    s->last_activity = now;
+    if (s->state == 0) {
+        int err = 0;
+        socklen_t el = sizeof(err);
+        if (getsockopt(s->fd, SOL_SOCKET, SO_ERROR, &err, &el) < 0) err = errno;
+        if (err) {
+            send_fail(d, s, strerror(err));
+            return;
+        }
+        s->state = 1;
+    }
+    if (s->state == 1) {
+        int rounds = 0;
+        while (rounds++ < 64) {
+            ssize_t n;
+            if (s->hdr_off < s->hdr_len) {
+                n = send(s->fd, s->hdr + s->hdr_off, s->hdr_len - s->hdr_off, MSG_NOSIGNAL);
+                if (n < 0 && errno == EINTR) continue;
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+                if (n <= 0) { send_fail(d, s, "send failed"); return; }
+                s->hdr_off += (size_t)n;
+                continue;
+            }
+            if (s->buf_off < s->buf_len) {
+                n = send(s->fd, s->buf + s->buf_off, s->buf_len - s->buf_off, MSG_NOSIGNAL);
+                if (n < 0 && errno == EINTR) continue;
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return;
+                if (n <= 0) { send_fail(d, s, "send failed"); return; }
+                s->buf_off += (size_t)n;
+                if (s->buf_off >= s->buf_len) s->buf_off = s->buf_len = 0;
+                continue;
+            }
+            if (s->file_left > 0) {
+                size_t want = sizeof(s->buf);
+                ssize_t r;
+                if ((uint64_t)want > s->file_left) want = (size_t)s->file_left;
+                r = read(s->file_fd, s->buf, want);
+                if (r < 0 && errno == EINTR) continue;
+                if (r <= 0) { send_fail(d, s, "read file failed"); return; }
+                s->buf_len = (size_t)r;
+                s->buf_off = 0;
+                s->file_left -= (uint64_t)r;
+                continue;
+            }
+            break;
+        }
+        if (s->hdr_off == s->hdr_len && s->buf_off == s->buf_len && s->file_left == 0) {
+            if (s->file_fd >= 0) { close(s->file_fd); s->file_fd = -1; }
+            s->state = 2;
+        } else {
+            return;
+        }
+    }
+    if (s->state == 2) {
+        if (!(pfd->revents & (POLLIN | POLLHUP | POLLERR))) return;
+        for (;;) {
+            char tmp[512];
+            ssize_t n = recv(s->fd, tmp, sizeof(tmp), 0);
+            if (n > 0) {
+                size_t take = sizeof(s->resp) - 1 - s->resp_len;
+                if (take > (size_t)n) take = (size_t)n;
+                if (take) {
+                    memcpy(s->resp + s->resp_len, tmp, take);
+                    s->resp_len += take;
+                    s->resp[s->resp_len] = '\0';
+                }
+                if (!s->status) {
+                    int st = 0;
+                    if (sscanf(s->resp, "HTTP/%*s %d", &st) == 1) s->status = st;
+                }
+                if (send_response_done(s)) break;
+                continue;
+            }
+            if (n == 0) break;
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return;
+            send_fail(d, s, "read response failed");
+            return;
+        }
+        if (s->status >= 200 && s->status < 300) {
+            BT_I("%s: taildrop sent %s to %s", d->tag, s->name, s->peer);
+            send_event(d, s, "sent", NULL);
+            close(s->fd);
+            s->fd = -1;
+            s->used = 0;
+        } else {
+            char e[64];
+            snprintf(e, sizeof(e), "HTTP %d", s->status);
+            send_fail(d, s, e);
+        }
+    }
+}
+
+static td_send* send_by_fd(bt_drive* d, int fd)
+{
+    int i;
+    if (!d || fd < 0) return NULL;
+    for (i = 0; i < TD_SEND_MAX; i++)
+        if (d->sends[i].used && d->sends[i].fd == fd) return &d->sends[i];
+    return NULL;
+}
+
 int bt_drive_pollfds(bt_drive* d, struct pollfd* out, int cap)
 {
     int n = 0, i;
@@ -3636,6 +4391,14 @@ int bt_drive_pollfds(bt_drive* d, struct pollfd* out, int cap)
     if (d->l6.fd >= 0 && n < cap) {
         out[n].fd = d->l6.fd;
         out[n].events = POLLIN;
+        out[n].revents = 0;
+        n++;
+    }
+    for (i = 0; i < TD_SEND_MAX; i++) {
+        td_send* s = &d->sends[i];
+        if (!s->used || s->fd < 0 || n >= cap) continue;
+        out[n].fd = s->fd;
+        out[n].events = (short)(s->state == 2 ? POLLIN : POLLOUT);
         out[n].revents = 0;
         n++;
     }
@@ -3680,6 +4443,8 @@ int bt_drive_owns(const bt_drive* d, int fd)
         if (!c->used) continue;
         if ((c->kind == 1 && c->fd == fd) || (c->kind == 2 && c->proxy_fd == fd)) return 1;
     }
+    for (i = 0; i < TD_SEND_MAX; i++)
+        if (d->sends[i].used && d->sends[i].fd == fd) return 1;
     return 0;
 }
 
@@ -3690,6 +4455,13 @@ void bt_drive_io(bt_drive* d, const struct pollfd* pfd, uint64_t now)
     if (pfd->fd == d->l4.fd || pfd->fd == d->l6.fd) {
         if (pfd->revents & POLLIN) accept_conn(d, pfd->fd == d->l4.fd ? &d->l4 : &d->l6);
         return;
+    }
+    {
+        td_send* s = send_by_fd(d, pfd->fd);
+        if (s) {
+            send_io(d, s, pfd, now);
+            return;
+        }
     }
     c = conn_by_fd(d, pfd->fd);
     if (!c) return;
@@ -3757,6 +4529,16 @@ uint64_t bt_drive_tick(bt_drive* d, uint64_t now)
         if (c->rto_at && c->rto_at < next) next = c->rto_at;
         if (c->failed) conn_close(c);
     }
+    for (i = 0; i < TD_SEND_MAX; i++) {
+        td_send* s = &d->sends[i];
+        if (!s->used) continue;
+        if (s->last_activity && now > s->last_activity + TD_SEND_TIMEOUT_NS) {
+            send_fail(d, s, "timed out");
+            continue;
+        }
+        if (s->last_activity && s->last_activity + TD_SEND_TIMEOUT_NS < next)
+            next = s->last_activity + TD_SEND_TIMEOUT_NS;
+    }
     return next;
 }
 
@@ -3791,6 +4573,8 @@ void bt_drive_net_changed(bt_drive* d, uint64_t now)
         if (c->kind == 2) conn_close(c);
         else if (c->proxy_fd >= 0) proxy_fail(c, "network changed");
     }
+    for (i = 0; i < TD_SEND_MAX; i++)
+        if (d->sends[i].used) send_fail(d, &d->sends[i], "network changed");
 }
 
 void bt_drive_net_event(bt_drive* d, uint64_t now)
@@ -3810,6 +4594,50 @@ void bt_drive_describe(const bt_drive* d, bt_writer* w)
     if (port) bt_put_u64(w, "drive_port", port);
     bt_put_u64(w, "drive_shares", d->n_shares);
     bt_put_u64(w, "drive_peers", bt_drive_peer_count(d));
+    bt_put(w, "drop_file_sharing", d->nm && ts_netmap_self_file_sharing(d->nm) ? "1" : "0");
+    if (port) bt_put_u64(w, "drop_port", port);
+    bt_put_u64(w, "drop_targets", bt_drive_drop_target_count(d));
+    bt_put_u64(w, "drop_sending", taildrop_sending_count(d));
+    bt_put_u64(w, "drop_receiving", taildrop_receiving_count(d));
+}
+
+size_t bt_drive_drop_sending(const bt_drive* d)
+{
+    return taildrop_sending_count(d);
+}
+
+size_t bt_drive_drop_receiving(const bt_drive* d)
+{
+    return taildrop_receiving_count(d);
+}
+
+int bt_drive_drop_file_sharing(const bt_drive* d)
+{
+    return d && d->nm && ts_netmap_self_file_sharing(d->nm);
+}
+
+size_t bt_drive_drop_dir(const bt_drive* d, char* out, size_t cap)
+{
+    size_t n;
+    if (!d || !out || !cap) return 0;
+    n = strlen(d->td_cfg.dir);
+    if (n >= cap) n = cap - 1;
+    memcpy(out, d->td_cfg.dir, n);
+    out[n] = '\0';
+    return n;
+}
+
+uint64_t bt_drive_drop_min_free(const bt_drive* d)
+{
+    return d ? d->td_cfg.min_free : BT_TAILDROP_MIN_FREE_DEFAULT;
+}
+
+uint16_t bt_drive_peerapi_port(const bt_drive* d)
+{
+    if (!d) return 0;
+    if (d->l4.fd >= 0) return d->l4.port;
+    if (d->l6.fd >= 0) return d->l6.port;
+    return 0;
 }
 
 size_t bt_drive_peer_count(const bt_drive* d)

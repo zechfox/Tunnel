@@ -1135,6 +1135,12 @@ static void ts_hook_dns_changed(void* ctx)
 
 /* A new login link (or none any more): the clients hear of it now, as of any change of the tunnel - the
  * reason stays "browser" while one link follows another. */
+static void ts_hook_taildrop(void* ctx, const bt_taildrop_event* ev)
+{
+    (void)ctx;
+    if (H.taildrop) H.taildrop(ev);
+}
+
 static void ts_hook_login_link(void* ctx)
 {
     bt_tunnel* t = (bt_tunnel*)ctx;
@@ -1200,6 +1206,7 @@ static int ts_up(bt_tunnel* t, uint64_t now)
     h.to_tun = ts_hook_to_tun;
     h.dns_changed = ts_hook_dns_changed;
     h.login_link = ts_hook_login_link;
+    h.taildrop_event = ts_hook_taildrop;
     t->engine = 1;
     t->ts = bt_ts_start(t->id, S, t->dev, &h, now, e, sizeof(e));
     if (!t->ts) {

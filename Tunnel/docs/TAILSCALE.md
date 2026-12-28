@@ -590,7 +590,50 @@ High), круглый «бейдж» на верхнем крае подложк
 выхода - по маршрутам, как сейчас: внутрь WARP); (2) локальная сеть по умолчанию - в выход, как у Go;
 (3) закрыто при сбое; (4) с выходом нельзя одновременно WARP (один полный туннель). **Объём:** 5-7 дней.
 
-## 11d. Taildrop - файлы между устройствами - проект (отложен Мишей 2026-10-23: «пока не делаем, оставляем в плане»)
+## 11d. Taildrop - файлы между устройствами - сделан (демон 1.3.0)
+
+**Сделано (демон 1.3.0, 2026-12-29).** Проект ниже сохранён как исходное описание; реализация:
+- **Права в netmap** (`ts_netmap`): `Node.Tags` -> `TS_NODE_TAGGED`; `Node.CapMap`/`Capabilities`
+  `https://tailscale.com/cap/file-sharing` -> `TS_NODE_FILE_SHARING` (и `file-sharing-target` у узла);
+  `PacketFilter`/`PacketFilters` разбирают `CapGrant` `https://tailscale.com/cap/file-send` и
+  `https://tailscale.com/cap/file-sharing-target`. Вопросы: `ts_netmap_self_file_sharing`,
+  `ts_netmap_self_tagged`, `ts_netmap_peer_has_file_send`, `ts_netmap_peer_has_file_target`,
+  `ts_netmap_peer_can_put_file` (не unsigned и (тот же пользователь и оба без тегов, или `file-send`)),
+  `ts_netmap_can_send_file_to` (наш `file-sharing` и (тот же пользователь или `file-sharing-target`)).
+- **Приём** (`bt_taildrive.c`, `PUT /v0/put/<имя>` на том же peer API; `bt_taildrop.c` - правила имён,
+  очередь, хранилище): имя - UTF-8 <=255 байт, без `/\:*"<>|`, без управляющих, без краевых пробелов,
+  не `.`/`..`, не `*.partial`/`*.deleted`; занятое имя -> `имя (1).ext` (`bt_taildrop_next_name`).
+  Тело - `Content-Length` или `chunked`; одновременно не больше 2 приёмов; ответ успеха `200 {}`.
+  Ошибки: 403 без права / без `file-sharing` у нас, 400 имя, 405 не PUT (докачки `GET` нет в первой
+  версии), 503 слишком много приёмов, 507 не хватает места (порог 200 МБ свободными после файла).
+  Запись - `<имя>.partial` (`O_CREAT|O_EXCL|O_NOFOLLOW`), `fsync`, `rename` в свободное имя; файл и
+  каталог отдаются `--owner`; прерванный приём удаляет `.partial`. Событие клиенту -
+  `event=taildrop action=received`.
+- **Отправка**: команды `tailscale.taildrop.get/targets/send` (и алиасы `tailscale.drop.*`); цели -
+  узлы с peerapi и правом (тот же пользователь или `file-sharing-target`); неблокирующий `PUT` обычным
+  TCP-сокетом по маршрутам (через tun), заголовок `Host: peer`, имя percent-encoded; итог -
+  `event=taildrop action=sent|failed`, тайм-аут 120 с. Приложение: цель «Поделиться -> Tunnel»
+  (`bb.action.SHARE`) и «Отправить файл...» в профиле; лист `ShareSheet.qml` выбирает устройство.
+- **Сервис**: `event=taildrop action=received` -> уведомление Hub «Файл от ПК: имя» (тап - открыть файл,
+  `doctorrokter.BBTunnel.OPENTAILDROP`). В `status` - `drop_file_sharing`, `drop_port`, `drop_targets`,
+  `drop_sending`, `drop_receiving`.
+- **Проверка**: `daemon/test/test_taildrop.c` - имена/следующее имя, порт peer API, права и теги netmap,
+  приём по HTTP (дубликаты, пустое тело, chunked, отказы 400/403/405/507, событие), отправка на
+  поддельный HTTP-сервер через loopback. `daemon/build.sh host` - все тесты зелёные (включая
+  `test_taildrive` и `test_ts_netmap`). **Ограничения:** `GET /v0/put` (докачка) не реализована, h2c не
+  реализован (только HTTP/1.1), формула порта peer API `bt_taildrop_peerapi_port` есть, но слушатель
+  по-прежнему на случайном порту (как Taildrive; порт объявляется в `Hostinfo.Services`).
+- **ACL для телефона с тегом `tag:phone`:** нужен грант (или вход без тега):
+```
+"grants": [
+  { "src": ["tag:phone"], "dst": ["autogroup:member"],
+    "app": { "https://tailscale.com/cap/file-send": null } },
+  { "src": ["autogroup:member"], "dst": ["tag:phone"],
+    "app": { "https://tailscale.com/cap/file-sharing-target": null } }
+]
+```
+(и атрибут узла `https://tailscale.com/cap/file-sharing` у телефона - включён в сети; без грантов
+устройству с тегом Taildrop файлы не шлёт и от него не принимает).
 
 Цель: принять файл с ПК или телефона сети («Отправить через Taildrop») и отправить файл с телефона на
 устройство сети.

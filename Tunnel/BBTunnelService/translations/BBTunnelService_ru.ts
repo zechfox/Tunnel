@@ -83,5 +83,17 @@
         <source>Log in: %1</source>
         <translation>Войдите: %1</translation>
     </message>
+    <message>
+        <source>File from PC: %1</source>
+        <translation>Файл от ПК: %1</translation>
+    </message>
+    <message>
+        <source>Saved to %1</source>
+        <translation>Сохранено в %1</translation>
+    </message>
+    <message>
+        <source>From %1, saved to %2</source>
+        <translation>От %1, сохранено в %2</translation>
+    </message>
 </context>
 </TS>

@@ -67,6 +67,7 @@ Notifier::Notifier(DaemonClient* client, ProfileList* profiles, QObject* parent)
     connect(profiles, SIGNAL(profileChanged(QObject*)), this, SLOT(evaluate()));
     connect(profiles, SIGNAL(listChanged()), this, SLOT(evaluate()));
     connect(profiles, SIGNAL(loadedChanged()), this, SLOT(evaluate()));
+    connect(profiles, SIGNAL(taildropEvent(QVariantMap)), this, SLOT(onTaildrop(QVariantMap)));
 
     // The app changed a setting (a switch in Settings > Notifications): acted on now, not at the next
     // event. QSettings replaces its file on a write, so the folder is watched, not the file - made
@@ -312,8 +313,29 @@ void Notifier::updateIndicator()
     post(QString::fromLatin1(kIndicatorKey), tr("Tunnel on"), text, QString(), true);
 }
 
+void Notifier::onTaildrop(const QVariantMap& data)
+{
+    if (data.value(QString::fromLatin1("action")).toString() != QLatin1String("received")) {
+        return;
+    }
+    const QString profile = data.value(QString::fromLatin1("profile")).toString();
+    const QString name = data.value(QString::fromLatin1("name")).toString();
+    const QString path = data.value(QString::fromLatin1("path")).toString();
+    const QString peer = data.value(QString::fromLatin1("peer")).toString();
+    if (name.isEmpty()) {
+        return;
+    }
+    useAppLanguage();
+    const QString key = QString::fromLatin1("taildrop_") + profile + QString::fromLatin1("_") + name;
+    const QString body = peer.isEmpty()
+            ? tr("Saved to %1").arg(path)
+            : tr("From %1, saved to %2").arg(peer, path);
+    post(key, tr("File from PC: %1").arg(name), body, profile, false,
+         QString::fromLatin1("doctorrokter.BBTunnel.OPENTAILDROP"), path);
+}
+
 void Notifier::post(const QString& key, const QString& title, const QString& body, const QString& profileId,
-        bool quiet)
+        bool quiet, const QString& action, const QString& data)
 {
     bb::platform::Notification notice(key);
     notice.setTitle(title);
@@ -324,7 +346,11 @@ void Notifier::post(const QString& key, const QString& title, const QString& bod
     // A tap opens the app - on the profile, when there is one (ApplicationUI::onInvoked).
     bb::system::InvokeRequest open;
     open.setTarget(QString::fromLatin1("doctorrokter.BBTunnel"));
-    if (!profileId.isEmpty()) {
+    if (!action.isEmpty()) {
+        open.setAction(action);
+        open.setMimeType(QString::fromLatin1("text/plain"));
+        open.setData(data.toUtf8());
+    } else if (!profileId.isEmpty()) {
         open.setAction(QString::fromLatin1("doctorrokter.BBTunnel.OPENPROFILE"));
         open.setMimeType(QString::fromLatin1("text/plain"));
         open.setData(profileId.toUtf8());

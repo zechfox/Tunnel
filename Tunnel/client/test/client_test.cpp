@@ -934,6 +934,24 @@ int runDemo()
             return lp->state() == u("down") && lp->tailnet().isEmpty();
         }));
     }
+
+    section("demo 5. Taildrop");
+    list.up(ts->id());
+    within(4000, [&] { return ts->state() == u("up"); });
+    list.loadTaildrop(ts->id());
+    list.loadDropTargets(ts->id());
+    step(u("Taildrop: file sharing and the NAS as a target"), within(2000, [&] {
+        return ts->fileSharing() && ts->dropTargets().size() == 1
+                && ts->dropTargets().at(0).toMap().value(u("name")).toString() == u("nas");
+    }));
+    QVariantMap taildropEvent;
+    QObject::connect(&list, &ProfileList::taildropEvent, [&](const QVariantMap& d) { taildropEvent = d; });
+    list.sendFile(ts->id(), u("/accounts/1000/shared/documents/report.txt"), u("nas"));
+    step(u("sending a file: the daemon answers sent"), within(2000, [&] {
+        return taildropEvent.value(u("action")).toString() == u("sent")
+                && taildropEvent.value(u("name")).toString() == u("report.txt")
+                && taildropEvent.value(u("peer")).toString() == u("nas");
+    }));
     return g_failed;
 }
 

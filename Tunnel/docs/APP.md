@@ -554,3 +554,26 @@ node ../../bb-shared/tools/gen-art.js --colors "#12055a,#26108c@55%,#3b1fc2" --g
   DAEMON §12). Слайды скрипта и запуска при загрузке, `app.putBootScript()` и `app.bootScriptPath` убраны, слайдов
   четыре: Tunnel - служба туннеля - перезагрузка и проверка (служба поднимается в течение 15 минут) - первый
   профиль. Описание слайдов выше - как было до этого.
+
+
+## 18. Taildrop - файлы (2026-12-29, демон 1.3.0)
+
+Приём и отправка файлов между телефоном и tailnet (TAILSCALE §11d, DAEMON §3).
+
+- **Приём:** файлы из сети пишутся демоном в `/accounts/1000/shared/downloads/Taildrop/` (владелец -
+  uid/gid приложения), событие `event=taildrop action=received` с `name`, `path`, `peer`, `size`.
+  Сервис показывает уведомление Hub «Файл от ПК: имя» (`tunnel::Notifier::onTaildrop`); тап открывает
+  приложение (`doctorrokter.BBTunnel.OPENTAILDROP`, путь в data), app вызывает системный просмотрщик
+  (`bb.action.OPEN` по `file://<path>`) и тост «Сохранено: путь».
+- **Отправка:** цель «Поделиться -> Tunnel» (`bb.action.SHARE` в `bar-descriptor.xml`) открывает
+  `sheets/ShareSheet.qml` со списком профилей Tailscale с правом `file-sharing` и их устройств
+  (`Profile.dropTargets`, `profile.dropTargets`, `profiles.loadDropTargets`/`loadTaildrop`); для
+  выбранного файла и устройства `profiles.sendFile(id, path, to)` -> `tailscale.taildrop.send`.
+  В разделе «Taildrop» страницы профиля - состояние права, счётчики передачи, список устройств и
+  кнопка «Отправить файл...» (выбор файла `FilePicker` -> тот же лист для профиля).
+- **Клиент:** `Profile.fileSharing`, `dropTargets`, `dropSending`, `dropReceiving`; `ProfileList` -
+  `loadTaildrop`, `loadDropTargets`/`loadTaildropTargets`, `sendFile`/`sendTaildrop`, сигналы
+  `taildropEvent(data)`, `fileReceived(profile, name, path, peer)`. Демо-демон отвечает на новые
+  команды, показывает NAS целью и событие `taildrop sent`.
+- **Тексты:** RU/PL добавлены в `BBTunnel.ts`/`BBTunnelService.ts` (контексты ProfilePage, ShareSheet,
+  main, tunnel::Notifier); «Что нового» - 1.3.0 (en/ru/pl).

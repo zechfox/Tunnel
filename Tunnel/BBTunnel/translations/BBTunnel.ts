@@ -820,6 +820,26 @@
         <source>Not yet: by a link, at the connection</source>
         <translation type="unfinished"></translation>
     </message>
+    <message>
+        <source>Taildrop</source>
+        <translation>Taildrop</translation>
+    </message>
+    <message>
+        <source>Transferring: %1 sent, %2 received</source>
+        <translation>Transferring: %1 sent, %2 received</translation>
+    </message>
+    <message>
+        <source>Files from the tailnet arrive in shared/downloads/Taildrop and are notified.</source>
+        <translation>Files from the tailnet arrive in shared/downloads/Taildrop and are notified.</translation>
+    </message>
+    <message>
+        <source>Files need the file-sharing node attribute in the tailnet&apos;s ACLs.</source>
+        <translation>Files need the file-sharing node attribute in the tailnet&apos;s ACLs.</translation>
+    </message>
+    <message>
+        <source>Send a file...</source>
+        <translation>Send a file...</translation>
+    </message>
 </context>
 <context>
     <name>QrScanPage</name>
@@ -1218,6 +1238,18 @@
         <source>How to start</source>
         <translation type="unfinished"></translation>
     </message>
+    <message>
+        <source>Sending %1 to %2...</source>
+        <translation>Sending %1 to %2...</translation>
+    </message>
+    <message>
+        <source>Choose a file to send</source>
+        <translation>Choose a file to send</translation>
+    </message>
+    <message>
+        <source>Saved: %1</source>
+        <translation>Saved: %1</translation>
+    </message>
 </context>
 <context>
     <name>tunnel::Notifier</name>
@@ -1348,6 +1380,33 @@
     <message>
         <source>Log in: %1</source>
         <translation type="unfinished"></translation>
+    </message>
+</context>
+<context>
+    <name>ShareSheet</name>
+    <message>
+        <source>Send via Taildrop</source>
+        <translation>Send via Taildrop</translation>
+    </message>
+    <message>
+        <source>Cancel</source>
+        <translation>Cancel</translation>
+    </message>
+    <message>
+        <source>File sharing is allowed by the tailnet.</source>
+        <translation>File sharing is allowed by the tailnet.</translation>
+    </message>
+    <message>
+        <source>File sharing needs the file-sharing node attribute.</source>
+        <translation>File sharing needs the file-sharing node attribute.</translation>
+    </message>
+    <message>
+        <source>No devices to send to.</source>
+        <translation>No devices to send to.</translation>
+    </message>
+    <message>
+        <source>Send</source>
+        <translation>Send</translation>
     </message>
 </context>
 </TS>

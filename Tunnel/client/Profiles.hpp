@@ -81,6 +81,12 @@ class Profile: public QObject
     Q_PROPERTY(int drivePort READ drivePort NOTIFY driveChanged)
     Q_PROPERTY(QVariantList driveShares READ driveShares NOTIFY driveChanged)
     Q_PROPERTY(QVariantList drivePeers READ drivePeers NOTIFY driveChanged)
+    // Taildrop (docs/TAILSCALE.md section 11d): whether our node may share files, the devices we can
+    // send to ({name, address, port, online, id}) and counters.
+    Q_PROPERTY(bool fileSharing READ fileSharing NOTIFY dropChanged)
+    Q_PROPERTY(QVariantList dropTargets READ dropTargets NOTIFY dropChanged)
+    Q_PROPERTY(int dropSending READ dropSending NOTIFY dropChanged)
+    Q_PROPERTY(int dropReceiving READ dropReceiving NOTIFY dropChanged)
 public:
     explicit Profile(const QString& id, QObject* parent = 0);
 
@@ -109,6 +115,10 @@ public:
     int drivePort() const { return m_drivePort; }
     QVariantList driveShares() const { return m_driveShares; }
     QVariantList drivePeers() const { return m_drivePeers; }
+    bool fileSharing() const { return m_fileSharing; }
+    QVariantList dropTargets() const { return m_dropTargets; }
+    int dropSending() const { return m_dropSending; }
+    int dropReceiving() const { return m_dropReceiving; }
 
     // From a profile.list item. true when anything changed.
     bool setSummary(const QVariantMap& item);
@@ -122,6 +132,8 @@ public:
     void setNodes(const QVariantList& items);
     void setDrive(const QVariantMap& reply, const QVariantList& items);
     void setDrivePeers(const QVariantList& items);
+    void setTaildrop(const QVariantMap& reply);
+    void setDropTargets(const QVariantList& items);
 
 Q_SIGNALS:
     void changed();
@@ -130,6 +142,7 @@ Q_SIGNALS:
     void tailnetChanged();
     void nodesChanged();
     void driveChanged();
+    void dropChanged();
     // For the service: the state moved from `was`.
     void stateMoved(const QString& was);
 
@@ -156,6 +169,10 @@ private:
     int m_drivePort;
     QVariantList m_driveShares;
     QVariantList m_drivePeers;
+    bool m_fileSharing;
+    QVariantList m_dropTargets;
+    int m_dropSending;
+    int m_dropReceiving;
 };
 
 class ProfileList: public QObject
@@ -216,6 +233,12 @@ public:
     Q_INVOKABLE void addDriveShare(const QString& id, const QString& name, const QString& path);
     Q_INVOKABLE void removeDriveShare(const QString& id, const QString& name);
     Q_INVOKABLE void loadDrivePeers(const QString& id);
+    // Taildrop: status, devices to send to, and sending a file (file= path on the phone, to= target name).
+    Q_INVOKABLE void loadTaildrop(const QString& id);
+    Q_INVOKABLE void loadDropTargets(const QString& id);
+    Q_INVOKABLE void loadTaildropTargets(const QString& id) { loadDropTargets(id); }
+    Q_INVOKABLE void sendFile(const QString& id, const QString& path, const QString& to);
+    Q_INVOKABLE void sendTaildrop(const QString& id, const QString& path, const QString& to) { sendFile(id, path, to); }
     // profile.get into the profile's details; kept current (a profile event loads them again) while
     // wanted - a profile page is open.
     Q_INVOKABLE void loadDetails(const QString& id);
@@ -242,6 +265,9 @@ Q_SIGNALS:
     // For the service: anything of a profile changed - its name, or its tunnel's reason alone (a
     // connection that does not come stays "connecting" and only gains a reason).
     void profileChanged(QObject* profile);
+    // Taildrop: a file arrived, was sent or failed (event=taildrop).
+    void taildropEvent(const QVariantMap& data);
+    void fileReceived(const QString& profile, const QString& name, const QString& path, const QString& peer);
 
 private Q_SLOTS:
     void onConnectedChanged();
@@ -276,6 +302,9 @@ private:
     QHash<int, QString> m_driveRequests;
     QHash<int, QString> m_drivePeerRequests;
     QHash<int, QString> m_driveCommands;
+    QHash<int, QString> m_dropRequests;
+    QHash<int, QString> m_dropTargetRequests;
+    QHash<int, QString> m_dropCommands;
     QHash<QString, int> m_detailsWanted;
     // A tunnel event for a profile the list does not have yet: a refresh is on its way.
     bool m_refreshing;

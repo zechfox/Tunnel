@@ -21,6 +21,7 @@
 #include <QObject>
 #include <QSet>
 #include <QString>
+#include <QVariantMap>
 
 class QFileSystemWatcher;
 class QTimer;
@@ -46,10 +47,11 @@ private Q_SLOTS:
     void onConnectedChanged();
     void checkDaemon();
     void onSettingsTouched();
+    void onTaildrop(const QVariantMap& data);
 
 private:
     void post(const QString& key, const QString& title, const QString& body, const QString& profileId,
-            bool quiet);
+            bool quiet, const QString& action = QString(), const QString& data = QString());
     void drop(const QString& key);
     void updateIndicator();
     void useAppLanguage();

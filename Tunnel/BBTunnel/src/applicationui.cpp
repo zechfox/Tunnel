@@ -153,6 +153,32 @@ void ApplicationUI::onInvoked(const bb::system::InvokeRequest& request)
         }
         return;
     }
+    // A received Taildrop file notification: open it (or show where it is).
+    if (action == QLatin1String("doctorrokter.BBTunnel.OPENTAILDROP")) {
+        const QString path = QString::fromUtf8(request.data().constData(), request.data().size()).trimmed();
+        if (!path.isEmpty()) {
+            m_pendingTaildrop = path;
+            emit openTaildropRequested(path);
+        }
+        return;
+    }
+    // "Share -> Tunnel": a file from the file manager, a mail or another app, sent by Taildrop.
+    if (action == QLatin1String("bb.action.SHARE")) {
+        QString path = request.uri().toLocalFile();
+        if (path.isEmpty()) {
+            const QString text = QString::fromUtf8(request.data().constData(), request.data().size()).trimmed();
+            if (text.startsWith(QLatin1String("file://"))) {
+                path = QUrl(text).toLocalFile();
+            } else if (text.startsWith(QLatin1String("/"))) {
+                path = text;
+            }
+        }
+        if (!path.isEmpty()) {
+            m_pendingShare = path;
+            emit shareRequested(path);
+        }
+        return;
+    }
     // "Open in Tunnel": a .conf from the file manager, a mail, a messenger.
     if (action == QLatin1String("bb.action.OPEN") || action == QLatin1String("bb.action.VIEW")) {
         const QString path = request.uri().toLocalFile();
@@ -175,6 +201,20 @@ QString ApplicationUI::takePendingProfile()
     const QString id = m_pendingProfile;
     m_pendingProfile.clear();
     return id;
+}
+
+QString ApplicationUI::takePendingShare()
+{
+    const QString path = m_pendingShare;
+    m_pendingShare.clear();
+    return path;
+}
+
+QString ApplicationUI::takePendingTaildrop()
+{
+    const QString path = m_pendingTaildrop;
+    m_pendingTaildrop.clear();
+    return path;
 }
 
 QString ApplicationUI::bundledDaemonVersion() const

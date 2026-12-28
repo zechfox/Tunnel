@@ -820,6 +820,26 @@
         <source>Not yet: by a link, at the connection</source>
         <translation>Jeszcze nie: przez link, przy połączeniu</translation>
     </message>
+    <message>
+        <source>Taildrop</source>
+        <translation>Taildrop</translation>
+    </message>
+    <message>
+        <source>Transferring: %1 sent, %2 received</source>
+        <translation>Przesyłanie: wysłano %1, odebrano %2</translation>
+    </message>
+    <message>
+        <source>Files from the tailnet arrive in shared/downloads/Taildrop and are notified.</source>
+        <translation>Pliki z sieci trafiają do shared/downloads/Taildrop i są zgłaszane powiadomieniem.</translation>
+    </message>
+    <message>
+        <source>Files need the file-sharing node attribute in the tailnet&apos;s ACLs.</source>
+        <translation>Pliki wymagają atrybutu węzła file-sharing w ACL sieci.</translation>
+    </message>
+    <message>
+        <source>Send a file...</source>
+        <translation>Wyślij plik...</translation>
+    </message>
 </context>
 <context>
     <name>QrScanPage</name>
@@ -1218,6 +1238,18 @@
         <source>How to start</source>
         <translation>Jak zacząć</translation>
     </message>
+    <message>
+        <source>Sending %1 to %2...</source>
+        <translation>Wysyłanie %1 do %2...</translation>
+    </message>
+    <message>
+        <source>Choose a file to send</source>
+        <translation>Wybierz plik do wysłania</translation>
+    </message>
+    <message>
+        <source>Saved: %1</source>
+        <translation>Zapisano: %1</translation>
+    </message>
 </context>
 <context>
     <name>tunnel::Notifier</name>
@@ -1348,6 +1380,33 @@
     <message>
         <source>Log in: %1</source>
         <translation>Zaloguj się: %1</translation>
+    </message>
+</context>
+<context>
+    <name>ShareSheet</name>
+    <message>
+        <source>Send via Taildrop</source>
+        <translation>Wyślij przez Taildrop</translation>
+    </message>
+    <message>
+        <source>Cancel</source>
+        <translation>Anuluj</translation>
+    </message>
+    <message>
+        <source>File sharing is allowed by the tailnet.</source>
+        <translation>Udostępnianie plików jest dozwolone w sieci.</translation>
+    </message>
+    <message>
+        <source>File sharing needs the file-sharing node attribute.</source>
+        <translation>Udostępnianie plików wymaga atrybutu węzła file-sharing.</translation>
+    </message>
+    <message>
+        <source>No devices to send to.</source>
+        <translation>Brak urządzeń do wysłania.</translation>
+    </message>
+    <message>
+        <source>Send</source>
+        <translation>Wyślij</translation>
     </message>
 </context>
 </TS>

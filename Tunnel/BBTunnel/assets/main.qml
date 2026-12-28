@@ -47,6 +47,8 @@ NavigationPane {
     property variant sources: []
     // The scanner was opened from the Tailscale sheet: what it reads goes back there.
     property bool tailscaleScan: false
+    // Taildrop (TAILSCALE.md section 11d): the profile whose "Send a file..." asked for a file.
+    property string sendProfile: ""
     // The app menu's sheets while they are up (Help, What's new): created on open, destroyed once closed, so a
     // closed one keeps no animation or binding working for nobody. Held here because createObject() gives them
     // no parent - this reference is what keeps them alive. Qt 4.8 reads an unset `variant` back as undefined,
@@ -54,6 +56,7 @@ NavigationPane {
     property variant helpSheetObj
     property variant changelogSheetObj
     property variant onboardingSheetObj
+    property variant shareSheetObj
 
     // The app menu (swipe down), as in every app of ours: Settings, Help / About, What's new; and How to
     // start - the setup guide.
@@ -118,6 +121,10 @@ NavigationPane {
                     nav.tailscaleScan = false;
                     tailscaleSheet.prepare("relogin", profileId, "");
                     tailscaleSheet.open();
+                }
+                onSendFileRequested: {
+                    nav.sendProfile = profileId;
+                    sendFilePicker.open();
                 }
                 // Its profile deleted - here or elsewhere: nothing left to show. Only while it is on
                 // top - the user may have gone back already.
@@ -212,6 +219,14 @@ NavigationPane {
                 nav.push(qrDef.createObject());
             }
         },
+        ComponentDefinition {
+            id: shareSheetDef
+            ShareSheet {
+                onSent: {
+                    nav.showToast(qsTr("Sending %1 to %2...").arg(importer.fileName(file)).arg(target));
+                }
+            }
+        },
         // ---- The app menu's sheets: created on open, destroyed once closed (openHelpSheet() ...) ----
         ComponentDefinition {
             id: helpSheetDef
@@ -229,6 +244,19 @@ NavigationPane {
             }
         },
         FilePicker {
+            id: sendFilePicker
+            type: FileType.Other
+            mode: FilePickerMode.Picker
+            title: qsTr("Choose a file to send") + Retranslate.onLocaleOrLanguageChanged
+            onFileSelected: {
+                if (selectedFiles.length > 0) {
+                    var who = nav.sendProfile;
+                    nav.sendProfile = "";
+                    nav.openShareFor(who, selectedFiles[0]);
+                }
+            }
+        },
+        FilePicker {
             id: filePicker
             type: FileType.Other
             mode: FilePickerMode.Picker
@@ -243,6 +271,13 @@ NavigationPane {
                 if (selectedFiles.length > 0) {
                     nav.importFile(selectedFiles[0]);
                 }
+            }
+        },
+        Invocation {
+            id: openFileInvoke
+            query {
+                mimeType: "*"
+                invokeActionId: "bb.action.OPEN"
             }
         },
         // Where the profile comes from: a file, a QR code, pasted text - or, for a new one, a
@@ -351,6 +386,8 @@ NavigationPane {
         daemon.connectedChanged.connect(nav.onDaemonConnected);
         app.importFileRequested.connect(nav.importFile);
         app.openProfileRequested.connect(nav.openProfile);
+        app.shareRequested.connect(nav.openShare);
+        app.openTaildropRequested.connect(nav.openReceived);
         nav.syncMenu();
         nav.recordVersion();
         // What came from outside at a cold start, before this page was there to hear it.
@@ -361,6 +398,14 @@ NavigationPane {
         var id = app.takePendingProfile();
         if (id !== "") {
             nav.openProfile(id);
+        }
+        var shared = app.takePendingShare();
+        if (shared !== "") {
+            nav.openShare(shared);
+        }
+        var received = app.takePendingTaildrop();
+        if (received !== "") {
+            nav.openReceived(received);
         }
         // The first start: the setup guide - unless the app was opened for something else.
         if (! settings.onboardingDone && path === "" && id === "") {
@@ -510,6 +555,39 @@ NavigationPane {
         var page = profileDef.createObject();
         page.profile = profile;
         nav.push(page);
+    }
+
+    // Taildrop: a file from another app, or from a profile page's "Send a file...".
+    function openShare(path) {
+        nav.openShareFor("", path);
+    }
+
+    function openShareFor(profileId, path) {
+        if (nav.shareSheetObj) {
+            nav.shareSheetObj.filePath = "";
+            nav.shareSheetObj.prepare(path, profileId);
+            return;
+        }
+        nav.shareSheetObj = shareSheetDef.createObject();
+        if (nav.shareSheetObj) {
+            nav.shareSheetObj.closed.connect(nav.shareSheetClosed);
+            nav.shareSheetObj.prepare(path, profileId);
+            nav.shareSheetObj.open();
+        }
+    }
+
+    function shareSheetClosed() {
+        var sheet = nav.shareSheetObj;
+        nav.shareSheetObj = null;
+        nav.dropSheet(sheet);
+    }
+
+    // A received file: open it with the system viewer.
+    function openReceived(path) {
+        openFileInvoke.query.uri = "file://" + path;
+        openFileInvoke.query.updateQuery();
+        openFileInvoke.trigger("bb.action.OPEN");
+        nav.showToast(qsTr("Saved: %1").arg(path));
     }
 
     // The list is in, or changed: a page that waited for its profile opens.

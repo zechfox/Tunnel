@@ -59,6 +59,8 @@ public:
     // taken once - "" when there is nothing.
     Q_INVOKABLE QString takePendingImport();
     Q_INVOKABLE QString takePendingProfile();
+    Q_INVOKABLE QString takePendingShare();
+    Q_INVOKABLE QString takePendingTaildrop();
 
     // The boot loop's, the daemon's and the service's logs in one file a share target can read (the
     // shared area: shared/misc/tunnel-log.txt, overwritten each time): its file:// URI, "" when no
@@ -72,6 +74,10 @@ Q_SIGNALS:
     void importFileRequested(const QString& path);
     // A tap on the service's notification: that profile's page.
     void openProfileRequested(const QString& id);
+    // A file shared with Tunnel (Taildrop, docs/TAILSCALE.md section 11d): its path.
+    void shareRequested(const QString& path);
+    // A tap on a received-file notification: the saved file's path.
+    void openTaildropRequested(const QString& path);
 
 private slots:
     void onSystemLanguageChanged();
@@ -92,6 +98,8 @@ private:
     bool m_statsWanted;
     QString m_pendingImport;
     QString m_pendingProfile;
+    QString m_pendingShare;
+    QString m_pendingTaildrop;
 };
 
 #endif /* ApplicationUI_HPP_ */

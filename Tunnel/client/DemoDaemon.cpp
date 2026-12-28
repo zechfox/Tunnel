@@ -185,6 +185,11 @@ QVariantMap DemoDaemon::describe(const Tunnel& t) const
         m.insert(s("drive_port"), s("41641"));
         m.insert(s("drive_shares"), QString::number(m_driveShares.size()));
         m.insert(s("drive_peers"), s("1"));
+        m.insert(s("drop_file_sharing"), s("1"));
+        m.insert(s("drop_port"), s("41641"));
+        m.insert(s("drop_targets"), s("1"));
+        m.insert(s("drop_sending"), s("0"));
+        m.insert(s("drop_receiving"), s("0"));
         if (t.reason == QLatin1String("browser")) {
             m.insert(s("auth_url"), s("https://login.tailscale.com/a/1f2e3d4c5b6a7980"));
         }
@@ -437,6 +442,75 @@ void DemoDaemon::request(int id, const QString& cmd, const QVariantMap& args)
         m.insert(s("profile"), profile);
         m.insert(s("count"), s("1"));
         reply(id, cmd, m);
+    } else if (cmd == QLatin1String("tailscale.taildrop.get") || cmd == QLatin1String("tailscale.drop.get")) {
+        Tunnel* t = find(profile);
+        if (t == 0 || t->type != QLatin1String("tailscale")) {
+            reply(id, cmd, QVariantMap(), 1, s("not a Tailscale profile"));
+            return;
+        }
+        if (t->state == QLatin1String("down") || t->state == QLatin1String("error")) {
+            reply(id, cmd, QVariantMap(), 5, s("the tunnel is not up: no tailnet"));
+            return;
+        }
+        QVariantMap m;
+        m.insert(s("profile"), profile);
+        m.insert(s("file_sharing"), s("1"));
+        m.insert(s("dir"), s("/accounts/1000/shared/downloads/Taildrop"));
+        m.insert(s("min_free"), s("209715200"));
+        m.insert(s("targets"), s("1"));
+        m.insert(s("sending"), s("0"));
+        m.insert(s("receiving"), s("0"));
+        reply(id, cmd, m);
+    } else if (cmd == QLatin1String("tailscale.taildrop.targets") || cmd == QLatin1String("tailscale.drop.targets")) {
+        Tunnel* t = find(profile);
+        if (t == 0 || t->type != QLatin1String("tailscale")) {
+            reply(id, cmd, QVariantMap(), 1, s("not a Tailscale profile"));
+            return;
+        }
+        if (t->state == QLatin1String("down") || t->state == QLatin1String("error")) {
+            reply(id, cmd, QVariantMap(), 5, s("the tunnel is not up: no tailnet"));
+            return;
+        }
+        QVariantMap item;
+        item.insert(s("id"), QString::number(id));
+        item.insert(s("profile"), profile);
+        item.insert(s("name"), s("nas"));
+        item.insert(s("address"), s("100.101.102.2"));
+        item.insert(s("port"), s("41641"));
+        item.insert(s("online"), s("1"));
+        item.insert(s("node_id"), s("2"));
+        push(s("item"), s("target"), item);
+        QVariantMap m;
+        m.insert(s("profile"), profile);
+        m.insert(s("count"), s("1"));
+        reply(id, cmd, m);
+    } else if (cmd == QLatin1String("tailscale.taildrop.send") || cmd == QLatin1String("tailscale.drop.send")) {
+        Tunnel* t = find(profile);
+        const QString path = args.value(s("file")).toString();
+        const QString to = args.value(s("to")).toString();
+        if (t == 0 || t->type != QLatin1String("tailscale")) {
+            reply(id, cmd, QVariantMap(), 1, s("not a Tailscale profile"));
+            return;
+        }
+        if (path.isEmpty() || to.isEmpty()) {
+            reply(id, cmd, QVariantMap(), 1, s("file= and to= are required"));
+            return;
+        }
+        const int slash = path.lastIndexOf(QLatin1Char('/'));
+        const QString name = slash >= 0 ? path.mid(slash + 1) : path;
+        QVariantMap m;
+        m.insert(s("profile"), profile);
+        m.insert(s("to"), to);
+        m.insert(s("name"), name);
+        reply(id, cmd, m);
+        QVariantMap ev;
+        ev.insert(s("profile"), profile);
+        ev.insert(s("action"), s("sent"));
+        ev.insert(s("name"), name);
+        ev.insert(s("path"), path);
+        ev.insert(s("peer"), to);
+        ev.insert(s("size"), s("0"));
+        push(s("event"), s("taildrop"), ev);
     } else if ((cmd == QLatin1String("profile.import") && args.value(s("type")).toString() == QLatin1String("tailscale"))
             || (cmd == QLatin1String("profile.update") && (args.contains(s("authkey")) || args.contains(s("login"))))) {
         // Tailscale: any key of the admin console's form, or login=link; the login itself would happen

@@ -132,6 +132,9 @@ uid приложения, права `0600` - дотянуться могут т
 | `tailscale.drive.add profile= name= path=` | добавить или заменить папку: имя нормализуется (a-z, 0-9, `_`, пробел, скобки), путь обязан быть существующим каталогом; живой туннель подхватывает сразу |
 | `tailscale.drive.remove profile= name=` | убрать папку из списка |
 | `tailscale.drive.peers profile=` | `item=peer` на каждый узел, чьи папки доступны: `name`, `address`, `port`, `url` (корень локального WebDAV); туннель поднят |
+| `tailscale.taildrop.get profile=` (и `tailscale.drop.get`) | Taildrop профиля (1.3.0, TAILSCALE §11d): `file_sharing` (`1`/`0` - право file-sharing у нашего узла), `dir` (папка приёма), `min_free` (порог свободного места), `targets`, `sending`, `receiving`; туннель поднят |
+| `tailscale.taildrop.targets profile=` (и `tailscale.drop.targets`) | `item=target` на каждый узел, кому можно отправить файл: `name` (DisplayName - им же `to=`), `address`, `port` (peer API), `online` (`1`/`0`/пусто), `node_id` |
+| `tailscale.taildrop.send profile= file= to=` (и `tailscale.drop.send`) | отправить файл `file=` (путь на телефоне) узлу `to=` (имя, адрес или node id из `targets`) через tun: `PUT /v0/put/<имя>` на его peer API; ответ сразу, итог - событие `event=taildrop` (`action=sent` или `failed`) |
 
 Причины состояния у Tailscale: `control` (нет связи с сервером управления; `detail` - почему), `relay`
 (домашний DERP не готов), `approval` (узел в сети, ждёт одобрения админа), `login` (ключ авторизации не
@@ -140,7 +143,16 @@ uid приложения, права `0600` - дотянуться могут т
 ждёт, пока по ней войдут на другом устройстве (`connecting`, ссылка - `auth_url`).
 
 **События:** `event=tunnel` (смена состояния), `event=stats`, `event=network` (сменилась сеть -
-для диагностики), `event=profile` (список изменился - второй клиент увидит правку первого).
+для диагностики), `event=profile` (список изменился - второй клиент увидит правку первого),
+`event=taildrop` (Taildrop, 1.3.0): `profile`, `action` (`received`, `sent`, `failed`), `name`, `path`,
+`peer` (от кого / кому), `size`, `error` (у `failed`).
+
+**Taildrop и запуск демона.** `bbtunneld --taildrop DIR` (по умолчанию
+`/accounts/1000/shared/downloads/Taildrop`) задаёт папку принимаемых файлов; `--owner UID:GID` делает
+её владельцем uid/gid приложения (файлы 0644, каталог 0775). `BT_TAILDROP_MIN_FREE` - порог свободного
+места в байтах для тестов (по умолчанию 200 МБ; приём отклоняется, если после файла останется меньше).
+В `status`/`event=tunnel` Tailscale добавлены `drop_file_sharing`, `drop_port`, `drop_targets`,
+`drop_sending`, `drop_receiving`.
 
 **Состояния туннеля:** `down`, `connecting` (разрешаем имя / первое рукопожатие), `up` (рукопожатие
 моложе 180 с), `reconnecting` (сеть сменилась или рукопожатие устарело, маршруты на месте), `error`

@@ -49,6 +49,12 @@ Taildrive (`src/bt_taildrive.c`, `test/test_taildrive.c`): папки узла �
 WebDAV `100.100.100.100:8080`; подробности и ограничения - `docs/TAILSCALE.md` §11f, команды -
 `docs/DAEMON.md` §3 (`tailscale.drive.*`).
 
+Taildrop (`src/bt_taildrop.{h,c}`, `PUT /v0/put/` в `src/bt_taildrive.c`, `test/test_taildrop.c`): приём
+файлов с tailnet в `shared/downloads/Taildrop` (`.partial`, `O_EXCL|O_NOFOLLOW`, порог 200 МБ, дубликаты
+`имя (1).ext`) и отправка файла на узел сети через его peer API; права - по узлу netmap и грантам
+`file-send`/`file-sharing-target`, у узла - `file-sharing`; события `event=taildrop`. Подробности -
+`docs/TAILSCALE.md` §11d, команды - `docs/DAEMON.md` §3 (`tailscale.taildrop.*`).
+
 ## Сборка и тесты
 
 ```

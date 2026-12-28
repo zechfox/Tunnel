@@ -639,6 +639,10 @@ static int capmap_read(const ts_json* d, int t, ts_node_in* in, ts_netmap_result
         if (ty != TS_JSON_NULL && ty != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, v);
         if (ts_json_key_is(d, k, "drive:share")) in->n.flags |= TS_NODE_DRIVE_SHARE;
         else if (ts_json_key_is(d, k, "drive:access")) in->n.flags |= TS_NODE_DRIVE_ACCESS;
+        else if (ts_json_key_is(d, k, "https://tailscale.com/cap/file-sharing"))
+            in->n.flags |= TS_NODE_FILE_SHARING;
+        else if (ts_json_key_is(d, k, "https://tailscale.com/cap/file-sharing-target"))
+            in->n.flags |= TS_NODE_FILE_TARGET;
     }
     return 1;
 }
@@ -657,6 +661,28 @@ static int caps_read(const ts_json* d, int t, ts_node_in* in, ts_netmap_result* 
         if (x == 2) continue;
         if (strcmp(cap, "drive:share") == 0) in->n.flags |= TS_NODE_DRIVE_SHARE;
         else if (strcmp(cap, "drive:access") == 0) in->n.flags |= TS_NODE_DRIVE_ACCESS;
+        else if (strcmp(cap, "https://tailscale.com/cap/file-sharing") == 0)
+            in->n.flags |= TS_NODE_FILE_SHARING;
+        else if (strcmp(cap, "https://tailscale.com/cap/file-sharing-target") == 0)
+            in->n.flags |= TS_NODE_FILE_TARGET;
+    }
+    return 1;
+}
+
+/* Node.Tags: only whether it is tagged matters for Taildrop (an empty or null list is untagged). */
+static int tags_read(const ts_json* d, int t, ts_node_in* in, ts_netmap_result* res)
+{
+    int e;
+    ts_json_type ty = ts_json_type_of(d, t);
+
+    if (ty == TS_JSON_NULL) return 1;
+    if (ty != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, t);
+    for (e = ts_json_first(d, t); e >= 0; e = ts_json_next(d, e)) {
+        char tag[128];
+        size_t len = 0;
+        int x = get_text(d, e, tag, sizeof(tag), &len, res);
+        if (!x) return 0;
+        if (x != 2) in->n.flags |= TS_NODE_TAGGED;
     }
     return 1;
 }
@@ -737,6 +763,10 @@ static int node_read(ts_netmap* nm, const ts_json* d, int t, ts_netmap_result* r
             break;
         case NF_HOSTINFO:
             if (!hostinfo_read(d, v, in, res)) return 0;
+            in->n.fp += fp_value(d, (unsigned)f, v);
+            break;
+        case NF_TAGS:
+            if (!tags_read(d, v, in, res)) return 0;
             in->n.fp += fp_value(d, (unsigned)f, v);
             break;
         case NF_CAPMAP:
@@ -1881,7 +1911,10 @@ static int capgrant_read(const ts_json* d, int t, ts_filter_rule* out, int* kept
                 size_t len = 0;
                 int x = get_text(d, e, cap, sizeof(cap), &len, res);
                 if (!x) return 0;
-                if (x == 1 && strcmp(cap, "tailscale.com/cap/drive-sharer") == 0) r.sharer = 1;
+                if (x != 1) continue;
+                if (strcmp(cap, "tailscale.com/cap/drive-sharer") == 0) r.sharer = 1;
+                else if (strcmp(cap, "https://tailscale.com/cap/file-send") == 0) r.file_send = 1;
+                else if (strcmp(cap, "https://tailscale.com/cap/file-sharing-target") == 0) r.file_target = 1;
             }
         } else {                                        /* CapMap */
             int j;
@@ -1896,15 +1929,23 @@ static int capgrant_read(const ts_json* d, int t, ts_filter_rule* out, int* kept
                 } else if (ts_json_key_is(d, j, "tailscale.com/cap/drive")) {
                     r.drive_cap = 1;
                     if (!drive_values_read(d, j + 1, &r, res)) return 0;
+                } else if (ts_json_key_is(d, j, "https://tailscale.com/cap/file-send")) {
+                    ts_json_type vt = ts_json_type_of(d, j + 1);
+                    if (vt != TS_JSON_NULL && vt != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, j + 1);
+                    r.file_send = 1;
+                } else if (ts_json_key_is(d, j, "https://tailscale.com/cap/file-sharing-target")) {
+                    ts_json_type vt = ts_json_type_of(d, j + 1);
+                    if (vt != TS_JSON_NULL && vt != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, j + 1);
+                    r.file_target = 1;
                 }
             }
         }
     }
-    if (out && (r.sharer || r.drive_cap || r.n_grants) && r.n_dsts) {
+    if (out && (r.sharer || r.drive_cap || r.n_grants || r.file_send || r.file_target) && r.n_dsts) {
         *out = r;
         *kept = 1;
     } else {
-        *kept = r.sharer || r.drive_cap || r.n_grants;
+        *kept = r.sharer || r.drive_cap || r.n_grants || r.file_send || r.file_target;
         if (*kept) res->filter_dropped++;
     }
     (void)ok;
@@ -2848,6 +2889,79 @@ int ts_netmap_drive_perm(const ts_netmap* nm, int family, const uint8_t* addr, c
         }
     }
     return best;
+}
+
+
+int ts_netmap_self_file_sharing(const ts_netmap* nm)
+{
+    return nm && nm->has_self && (nm->self.flags & TS_NODE_FILE_SHARING);
+}
+
+int ts_netmap_self_tagged(const ts_netmap* nm)
+{
+    return nm && nm->has_self && (nm->self.flags & TS_NODE_TAGGED);
+}
+
+int ts_node_tagged(const ts_node* n)
+{
+    return n && (n->flags & TS_NODE_TAGGED);
+}
+
+int ts_netmap_peer_has_file_send(const ts_netmap* nm, int family, const uint8_t* addr)
+{
+    size_t i, j;
+
+    if (!nm) return 0;
+    for (i = 0; i < TS_NM_FILTERS_MAX; i++) {
+        const ts_named_filter* f = &nm->filters[i];
+        if (!f->used) continue;
+        for (j = 0; j < f->n; j++)
+            if (f->rules[j].file_send && filter_rule_matches(nm, &f->rules[j], family, addr)) return 1;
+    }
+    return 0;
+}
+
+int ts_netmap_peer_has_file_target(const ts_netmap* nm, int family, const uint8_t* addr)
+{
+    size_t i, j;
+    const ts_node* peer = nm ? ts_netmap_find_addr(nm, family, addr, ts_time_zero()) : NULL;
+
+    if (!nm) return 0;
+    if (peer && (peer->flags & TS_NODE_FILE_TARGET)) return 1;
+    for (i = 0; i < TS_NM_FILTERS_MAX; i++) {
+        const ts_named_filter* f = &nm->filters[i];
+        if (!f->used) continue;
+        for (j = 0; j < f->n; j++)
+            if (f->rules[j].file_target && filter_rule_matches(nm, &f->rules[j], family, addr)) return 1;
+    }
+    return 0;
+}
+
+int ts_netmap_peer_can_put_file(const ts_netmap* nm, int family, const uint8_t* addr)
+{
+    const ts_node* peer;
+
+    if (!nm || !nm->has_self) return 0;
+    peer = ts_netmap_find_addr(nm, family, addr, ts_time_zero());
+    if (!peer || (peer->flags & TS_NODE_UNSIGNED)) return 0;
+    if (peer->user == nm->self.user && !ts_netmap_self_tagged(nm) && !ts_node_tagged(peer)) return 1;
+    return ts_netmap_peer_has_file_send(nm, family, addr);
+}
+
+int ts_netmap_can_send_file_to(const ts_netmap* nm, const ts_node* n)
+{
+    const wg_prefix* a;
+    size_t j;
+
+    if (!nm || !nm->has_self || !n) return 0;
+    if (!ts_netmap_self_file_sharing(nm)) return 0;
+    if (n->flags & TS_NODE_UNSIGNED) return 0;
+    if (n->user == nm->self.user) return 1;
+    if (n->flags & TS_NODE_FILE_TARGET) return 1;
+    a = ts_node_addrs(nm, n);
+    for (j = 0; j < n->n_addrs; j++)
+        if (a[j].family && ts_netmap_peer_has_file_target(nm, a[j].family, a[j].addr)) return 1;
+    return 0;
 }
 
 /* --------------------------------------------------------------------- routing */

@@ -55,5 +55,6 @@ int      bt_ctl_idle(void);                         /* nothing waiting to be wri
 void bt_ctl_event_tunnel(bt_tunnel* t);
 void bt_ctl_event_profile(const char* id, const char* action);
 void bt_ctl_event_network(void);
+void bt_ctl_event_taildrop(const bt_taildrop_event* ev);
 
 #endif /* BT_CTL_H */

@@ -2067,6 +2067,12 @@ static void drive_to_tun(void* ctx, const uint8_t* pkt, size_t len)
 /* --------------------------------------------------------------------- start and stop */
 
 /* The addresses the last netmap gave: on the tun at once, before control answers. */
+static void drive_taildrop_event(void* ctx, const bt_taildrop_event* ev)
+{
+    bt_ts* ts = (bt_ts*)ctx;
+    if (ts && ts->hooks.taildrop_event) ts->hooks.taildrop_event(ts->hooks.ctx, ev);
+}
+
 static void cached_addresses(bt_ts* ts)
 {
     wg_prefix a[TS_PROFILE_ADDRS];
@@ -2178,6 +2184,7 @@ bt_ts* bt_ts_start(const char* id, bt_store* store, wg_device* dev, const bt_ts_
         memset(&dio, 0, sizeof(dio));
         dio.ctx = ts;
         dio.to_tun = drive_to_tun;
+        dio.taildrop_event = drive_taildrop_event;
         ts->drive = bt_drive_new(store, id, ts->tag, &dio);
         if (!ts->drive) {
             snprintf(err, errlen, "out of memory (taildrive)");
@@ -2603,4 +2610,48 @@ size_t bt_ts_drive_peer_count(const bt_ts* ts)
 void bt_ts_drive_peer_put(const bt_ts* ts, size_t i, bt_writer* w)
 {
     if (ts && ts->drive) bt_drive_peer_put(ts->drive, i, w);
+}
+
+size_t bt_ts_drop_target_count(const bt_ts* ts)
+{
+    return ts && ts->drive ? bt_drive_drop_target_count(ts->drive) : 0;
+}
+
+void bt_ts_drop_target_put(const bt_ts* ts, size_t i, bt_writer* w)
+{
+    if (ts && ts->drive) bt_drive_drop_target_put(ts->drive, i, w);
+}
+
+int bt_ts_drop_send(bt_ts* ts, const char* target, const char* path, char* err, size_t errlen)
+{
+    if (!ts || !ts->drive) {
+        if (err && errlen) snprintf(err, errlen, "tailnet is not up");
+        return 0;
+    }
+    return bt_drive_drop_send(ts->drive, target, path, err, errlen);
+}
+
+size_t bt_ts_drop_sending(const bt_ts* ts)
+{
+    return ts && ts->drive ? bt_drive_drop_sending(ts->drive) : 0;
+}
+
+size_t bt_ts_drop_receiving(const bt_ts* ts)
+{
+    return ts && ts->drive ? bt_drive_drop_receiving(ts->drive) : 0;
+}
+
+int bt_ts_drop_file_sharing(const bt_ts* ts)
+{
+    return ts && ts->drive && bt_drive_drop_file_sharing(ts->drive);
+}
+
+size_t bt_ts_drop_dir(const bt_ts* ts, char* out, size_t cap)
+{
+    return ts && ts->drive ? bt_drive_drop_dir(ts->drive, out, cap) : 0;
+}
+
+uint64_t bt_ts_drop_min_free(const bt_ts* ts)
+{
+    return ts && ts->drive ? bt_drive_drop_min_free(ts->drive) : BT_TAILDROP_MIN_FREE_DEFAULT;
 }

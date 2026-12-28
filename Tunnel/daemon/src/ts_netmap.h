@@ -149,6 +149,9 @@ int ts_key_parse(const char* s, size_t len, const char* prefix, uint8_t out[32])
 #define TS_NODE_ALLOWED_ADDRS   0x0080      /* its AllowedIPs are its Addresses (kept once) */
 #define TS_NODE_DRIVE_SHARE     0x0100      /* NodeAttrsTaildriveShare: "drive:share" */
 #define TS_NODE_DRIVE_ACCESS    0x0200      /* NodeAttrsTaildriveAccess: "drive:access" */
+#define TS_NODE_TAGGED          0x0400      /* Tags is not empty: an ACL-tagged node */
+#define TS_NODE_FILE_SHARING    0x0800      /* Node.CapMap: https://tailscale.com/cap/file-sharing */
+#define TS_NODE_FILE_TARGET     0x1000      /* Node.CapMap: https://tailscale.com/cap/file-sharing-target */
 
 typedef struct {
     int64_t   id;                       /* NodeID */
@@ -321,6 +324,8 @@ typedef struct {
     wg_prefix      dsts[TS_NM_FILTER_DSTS_MAX];
     uint8_t        sharer;                  /* tailscale.com/cap/drive-sharer present */
     uint8_t        drive_cap;               /* tailscale.com/cap/drive present (any value) */
+    uint8_t        file_send;               /* https://tailscale.com/cap/file-send present */
+    uint8_t        file_target;             /* https://tailscale.com/cap/file-sharing-target present */
     uint8_t        n_grants;
     ts_drive_grant grants[TS_NM_FILTER_GRANTS_MAX];
 } ts_filter_rule;
@@ -477,6 +482,22 @@ const ts_node* ts_netmap_find_addr(const ts_netmap* nm, int family, const uint8_
 int ts_netmap_peer_has_sharer(const ts_netmap* nm, int family, const uint8_t* addr);
 int ts_netmap_peer_has_drive(const ts_netmap* nm, int family, const uint8_t* addr);
 int ts_netmap_drive_perm(const ts_netmap* nm, int family, const uint8_t* addr, const char* share);
+
+/*
+ * Taildrop (TAILSCALE.md section 11d): our node has the file-sharing capability, whether our node
+ * is tagged, and the file-send / file-sharing-target grants the peer at `addr` has to this node.
+ * A peer may send us a file when it is not unsigned and either both nodes are untagged and belong
+ * to the same user, or the peer has the file-send capability. We may send to a node when our node
+ * has file-sharing and either the same user or the node has file-sharing-target (also read from
+ * the node's own CapMap, which Tailscale publishes for peers).
+ */
+int ts_netmap_self_file_sharing(const ts_netmap* nm);
+int ts_netmap_self_tagged(const ts_netmap* nm);
+int ts_node_tagged(const ts_node* n);
+int ts_netmap_peer_has_file_send(const ts_netmap* nm, int family, const uint8_t* addr);
+int ts_netmap_peer_has_file_target(const ts_netmap* nm, int family, const uint8_t* addr);
+int ts_netmap_peer_can_put_file(const ts_netmap* nm, int family, const uint8_t* addr);
+int ts_netmap_can_send_file_to(const ts_netmap* nm, const ts_node* n);
 
 
 /* Whether a node counts as expired at `now` (control's clock where known: see ControlTime), as

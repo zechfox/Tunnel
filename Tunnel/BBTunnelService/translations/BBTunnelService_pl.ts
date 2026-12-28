@@ -83,5 +83,17 @@
         <source>Log in: %1</source>
         <translation>Zaloguj się: %1</translation>
     </message>
+    <message>
+        <source>File from PC: %1</source>
+        <translation>Plik z komputera: %1</translation>
+    </message>
+    <message>
+        <source>Saved to %1</source>
+        <translation>Zapisano w %1</translation>
+    </message>
+    <message>
+        <source>From %1, saved to %2</source>
+        <translation>Od %1, zapisano w %2</translation>
+    </message>
 </context>
 </TS>

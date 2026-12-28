@@ -24,6 +24,7 @@
 #include "bt_log.h"
 #include "bt_plat.h"
 #include "bt_store.h"
+#include "bt_taildrop.h"
 #include "bt_tls.h"
 #include "bt_tunnel.h"
 #include "bt_version.h"
@@ -147,6 +148,11 @@ static void on_tunnel_changed(bt_tunnel* t)
     bt_ctl_event_tunnel(t);
 }
 
+static void on_taildrop(const bt_taildrop_event* ev)
+{
+    bt_ctl_event_taildrop(ev);
+}
+
 /* Before 1.1.0 one profile of any kind was always on, in always_on. A Tailscale one moves to its own
  * place: always_on is for the others now. */
 static void always_on_settle(bt_settings* st)
@@ -198,7 +204,7 @@ static void usage(void)
     fprintf(stderr,
             "usage: bbtunneld --state DIR --socket PATH [--log FILE.txt] [--owner UID:GID]\n"
             "                 [--dns-file PATH] [--egress auto|fib|bind|hostroute] [--ca-file PEM]\n"
-            "                 [--foreground] [--debug] [--clock-offset SECONDS]\n");
+            "                 [--taildrop DIR] [--foreground] [--debug] [--clock-offset SECONDS]\n");
     exit(2);
 }
 
@@ -210,6 +216,7 @@ int main(int argc, char** argv)
     const char* dns_file = NULL;
     const char* egress = NULL;
     const char* ca_file = NULL;
+    const char* taildrop_dir = NULL;
     int owner_uid = -1, owner_gid = -1, foreground = 0, debug = 0, i;
     char old_log[512];
     bt_plat_opts po;
@@ -228,6 +235,7 @@ int main(int argc, char** argv)
         else if (strcmp(a, "--dns-file") == 0 && v) dns_file = argv[++i];
         else if (strcmp(a, "--egress") == 0 && v) egress = argv[++i];
         else if (strcmp(a, "--ca-file") == 0 && v) ca_file = argv[++i];
+        else if (strcmp(a, "--taildrop") == 0 && v) taildrop_dir = argv[++i];
         else if (strcmp(a, "--owner") == 0 && v) {
             if (sscanf(argv[++i], "%d:%d", &owner_uid, &owner_gid) != 2) usage();
         } else if (strcmp(a, "--clock-offset") == 0 && v) bt_clock_offset_sec = strtoll(argv[++i], NULL, 10);
@@ -254,6 +262,23 @@ int main(int argc, char** argv)
         log_dir_make(log_path, owner_uid, owner_gid);
         if (!bt_log_open(log_path, old_log, 256 * 1024, owner_uid, owner_gid))
             fprintf(stderr, "bbtunneld: cannot open the log %s: %s\n", log_path, strerror(errno));
+    }
+    {
+        bt_taildrop_cfg dc;
+        const char* mf = getenv("BT_TAILDROP_MIN_FREE");
+        bt_taildrop_config_defaults(&dc);
+        if (taildrop_dir && taildrop_dir[0]) snprintf(dc.dir, sizeof(dc.dir), "%s", taildrop_dir);
+        else if (access("/accounts/1000/shared", F_OK) != 0 && !getenv("BT_TAILDROP_DIR"))
+            snprintf(dc.dir, sizeof(dc.dir), "shared/downloads/Taildrop");
+        dc.uid = owner_uid;
+        dc.gid = owner_gid;
+        if (mf && *mf) {
+            char* end = NULL;
+            unsigned long long v = strtoull(mf, &end, 10);
+            if (end && end != mf && v) dc.min_free = (uint64_t)v;
+        }
+        bt_taildrop_set_config(&dc);
+        BT_I("taildrop: %s (min free %llu MB)", dc.dir, (unsigned long long)(dc.min_free >> 20));
     }
     BT_I("bbtunneld %s starting%s", BT_VERSION, bt_clock_offset_sec ? " (clock offset for a test)" : "");
 
@@ -288,6 +313,7 @@ int main(int argc, char** argv)
     memset(&hooks, 0, sizeof(hooks));
     hooks.changed = on_tunnel_changed;
     hooks.applied = journal_write;
+    hooks.taildrop = on_taildrop;
     bt_tunnels_init(&store, &hooks);
 
     memset(&co, 0, sizeof(co));

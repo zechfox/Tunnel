@@ -1,5 +1,13 @@
 [
     {
+        "version": "1.3.0",
+        "date": "2026-12-29",
+        "changes": [
+            "Taildrop: wysyłanie plików na telefon z innego urządzenia sieci Tailscale (z menedżera plików, „Udostępnij -> Tunnel” lub strony profilu) i odbieranie plików z sieci do shared/downloads/Taildrop z powiadomieniem w Hubie.",
+            "Taildrop wymaga atrybutu węzła file-sharing (lub uprawnienia file-send) w ACL sieci; urządzenia i stan Taildrop są na stronie profilu."
+        ]
+    },
+    {
         "version": "1.2.0",
         "date": "2026-12-28",
         "changes": [

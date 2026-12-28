@@ -38,6 +38,7 @@ Page {
 
     signal replaceRequested(string profileId)
     signal reloginRequested(string profileId)
+    signal sendFileRequested(string profileId)
     signal closeRequested()
 
     onProfileChanged: {
@@ -95,6 +96,8 @@ Page {
         if (page.profile !== null && page.profile.tailscale && page.profile.active && daemon.connected) {
             profiles.loadDrive(page.profileId);
             profiles.loadDrivePeers(page.profileId);
+            profiles.loadTaildrop(page.profileId);
+            profiles.loadDropTargets(page.profileId);
         }
     }
 
@@ -742,6 +745,74 @@ Page {
                                     copiedToast.show();
                                 }
                             }
+                        }
+                    }
+                }
+            }
+
+            // ---- Taildrop: files to and from the tailnet (TAILSCALE.md section 11d) -----------------------
+            Header {
+                visible: page.profile !== null && page.profile.tailscale && page.profile.active
+                title: qsTr("Taildrop") + Retranslate.onLocaleOrLanguageChanged
+                subtitle: page.profile !== null && page.profile.dropSending + page.profile.dropReceiving > 0
+                        ? qsTr("Transferring: %1 sent, %2 received").arg(page.profile.dropSending).arg(page.profile.dropReceiving) + Retranslate.onLocaleOrLanguageChanged
+                        : ""
+            }
+
+            Container {
+                visible: page.profile !== null && page.profile.tailscale && page.profile.active
+                horizontalAlignment: HorizontalAlignment.Fill
+                topPadding: ui.du(1)
+                leftPadding: ui.du(dimens.pad)
+                rightPadding: ui.du(dimens.pad)
+                bottomPadding: ui.du(1)
+
+                Label {
+                    text: (page.profile !== null && page.profile.fileSharing
+                            ? qsTr("Files from the tailnet arrive in shared/downloads/Taildrop and are notified.")
+                            : qsTr("Files need the file-sharing node attribute in the tailnet's ACLs.")) + Retranslate.onLocaleOrLanguageChanged
+                    textStyle.color: ui.palette.secondaryTextOnPlain
+                    multiline: true
+                }
+
+                Button {
+                    topMargin: ui.du(1)
+                    enabled: page.profile !== null && page.profile.fileSharing
+                    text: qsTr("Send a file...") + Retranslate.onLocaleOrLanguageChanged
+                    onClicked: page.sendFileRequested(page.profileId)
+                }
+
+                Repeater {
+                    model: page.profile !== null ? page.profile.dropTargets : []
+                    Container {
+                        horizontalAlignment: HorizontalAlignment.Fill
+                        topMargin: ui.du(1)
+                        layout: StackLayout {
+                            orientation: LayoutOrientation.LeftToRight
+                        }
+                        Container {
+                            verticalAlignment: VerticalAlignment.Center
+                            layoutProperties: StackLayoutProperties {
+                                spaceQuota: 1
+                            }
+                            Label {
+                                text: modelData.name
+                                bottomMargin: 0
+                            }
+                            Label {
+                                topMargin: 0
+                                text: modelData.address + ":" + modelData.port
+                                textStyle.base: SystemDefaults.TextStyles.SubtitleText
+                                textStyle.color: ui.palette.secondaryTextOnPlain
+                            }
+                        }
+                        Label {
+                            verticalAlignment: VerticalAlignment.Center
+                            text: modelData.online === "1"
+                                    ? qsTr("online") + Retranslate.onLocaleOrLanguageChanged
+                                    : (modelData.online === "0" ? qsTr("offline") + Retranslate.onLocaleOrLanguageChanged : "")
+                            textStyle.base: SystemDefaults.TextStyles.SubtitleText
+                            textStyle.color: ui.palette.secondaryTextOnPlain
                         }
                     }
                 }

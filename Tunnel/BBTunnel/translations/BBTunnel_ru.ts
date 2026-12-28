@@ -820,6 +820,26 @@
         <source>Not yet: by a link, at the connection</source>
         <translation>Ещё нет: по ссылке, при подключении</translation>
     </message>
+    <message>
+        <source>Taildrop</source>
+        <translation>Taildrop</translation>
+    </message>
+    <message>
+        <source>Transferring: %1 sent, %2 received</source>
+        <translation>Передача: отправлено %1, получено %2</translation>
+    </message>
+    <message>
+        <source>Files from the tailnet arrive in shared/downloads/Taildrop and are notified.</source>
+        <translation>Файлы из сети приходят в shared/downloads/Taildrop и показываются в уведомлениях.</translation>
+    </message>
+    <message>
+        <source>Files need the file-sharing node attribute in the tailnet&apos;s ACLs.</source>
+        <translation>Для файлов нужен атрибут узла file-sharing в ACL сети.</translation>
+    </message>
+    <message>
+        <source>Send a file...</source>
+        <translation>Отправить файл...</translation>
+    </message>
 </context>
 <context>
     <name>QrScanPage</name>
@@ -1218,6 +1238,18 @@
         <source>How to start</source>
         <translation>Как начать</translation>
     </message>
+    <message>
+        <source>Sending %1 to %2...</source>
+        <translation>Отправка %1 на %2...</translation>
+    </message>
+    <message>
+        <source>Choose a file to send</source>
+        <translation>Выберите файл для отправки</translation>
+    </message>
+    <message>
+        <source>Saved: %1</source>
+        <translation>Сохранено: %1</translation>
+    </message>
 </context>
 <context>
     <name>tunnel::Notifier</name>
@@ -1348,6 +1380,33 @@
     <message>
         <source>Log in: %1</source>
         <translation>Войдите: %1</translation>
+    </message>
+</context>
+<context>
+    <name>ShareSheet</name>
+    <message>
+        <source>Send via Taildrop</source>
+        <translation>Отправить через Taildrop</translation>
+    </message>
+    <message>
+        <source>Cancel</source>
+        <translation>Отмена</translation>
+    </message>
+    <message>
+        <source>File sharing is allowed by the tailnet.</source>
+        <translation>Обмен файлами разрешён в сети.</translation>
+    </message>
+    <message>
+        <source>File sharing needs the file-sharing node attribute.</source>
+        <translation>Для обмена файлами нужен атрибут узла file-sharing.</translation>
+    </message>
+    <message>
+        <source>No devices to send to.</source>
+        <translation>Нет устройств для отправки.</translation>
+    </message>
+    <message>
+        <source>Send</source>
+        <translation>Отправить</translation>
     </message>
 </context>
 </TS>

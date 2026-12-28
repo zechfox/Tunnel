@@ -29,6 +29,7 @@
 
 #include "bt_proto.h"
 #include "bt_store.h"
+#include "bt_taildrop.h"
 #include "ts_netmap.h"
 
 #define BT_DRIVE_LOCAL_PORT     8080
@@ -45,6 +46,14 @@ typedef struct {
     void* ctx;
     /* An answer for a local TCP connection to 100.100.100.100:8080 goes back through the tun. */
     void (*to_tun)(void* ctx, const uint8_t* pkt, size_t len);
+    /* Taildrop (TAILSCALE.md section 11d): where received files go (NULL: the daemon's default),
+     * their owner (-1: leave alone) and minimum free space (0: 200 MB). */
+    const char* taildrop_dir;
+    int         taildrop_uid;
+    int         taildrop_gid;
+    uint64_t    taildrop_min_free;
+    /* A file arrived, a file was sent (or failed): the control socket event=taildrop. */
+    void (*taildrop_event)(void* ctx, const bt_taildrop_event* ev);
 } bt_drive_io_hooks;
 
 typedef struct bt_drive bt_drive;
@@ -96,9 +105,26 @@ int bt_drive_quad100(bt_drive* d, const uint8_t* pkt, size_t len, uint64_t now);
 void bt_drive_net_changed(bt_drive* d, uint64_t now);
 void bt_drive_net_event(bt_drive* d, uint64_t now);
 
-/* For status/profile.get: drive_share, drive_access, drive_port, drive_shares, drive_peers. */
+/* For status/profile.get: drive_share, drive_access, drive_port, drive_shares, drive_peers;
+ * Taildrop: drop_file_sharing, drop_port, drop_targets, drop_sending, drop_receiving. */
 void   bt_drive_describe(const bt_drive* d, bt_writer* w);
 size_t bt_drive_peer_count(const bt_drive* d);
 void   bt_drive_peer_put(const bt_drive* d, size_t i, bt_writer* w);
+
+/* --- Taildrop (TAILSCALE.md section 11d) --------------------------------------------------- */
+
+/* Nodes we can send a file to: same user or file-sharing-target, with a peerapi port. */
+size_t bt_drive_drop_target_count(const bt_drive* d);
+void   bt_drive_drop_target_put(const bt_drive* d, size_t i, bt_writer* w);
+/* Starts sending `path` (its basename) to `target` (display name, an address, or node id as text).
+ * Non-blocking: the poll loop finishes it and emits the taildrop event. 1 when started, else 0 with
+ * err set. */
+int    bt_drive_drop_send(bt_drive* d, const char* target, const char* path, char* err, size_t errlen);
+size_t bt_drive_drop_sending(const bt_drive* d);
+size_t bt_drive_drop_receiving(const bt_drive* d);
+int    bt_drive_drop_file_sharing(const bt_drive* d);
+size_t bt_drive_drop_dir(const bt_drive* d, char* out, size_t cap);
+uint64_t bt_drive_drop_min_free(const bt_drive* d);
+uint16_t bt_drive_peerapi_port(const bt_drive* d);
 
 #endif /* BT_TAILDRIVE_H */

@@ -1,6 +1,6 @@
 # Tunnel
 
-A VPN client for rooted BlackBerry 10 phones: WireGuard, AmneziaWG and Tailscale (with Taildrive file sharing), on an engine of its own.
+A VPN client for rooted BlackBerry 10 phones: WireGuard, AmneziaWG and Tailscale (with Taildrive folder sharing and Taildrop files), on an engine of its own.
 
 **Published as is. There is no support: issues and pull requests are closed on purpose. Take it, fork it, do
 whatever you want with it.**

@@ -41,14 +41,14 @@
         can also be 1-part or 2-part. It is not necessary to have a 3-part value.
         An updated version of application must have a versionNumber value higher
         than the previous version. Required. -->
-    <versionNumber>1.2.0</versionNumber>
+    <versionNumber>1.3.0</versionNumber>
     <category>core.media</category>
     <!-- 10.3.0 is the minimum: the QML imports bb.cascades 1.4, which arrived in BB10 OS 10.3.0. -->
     <platformVersion>10.3.0</platformVersion>
 
     <!-- Fourth digit segment of the package version. First three segments are
         taken from the <versionNumber> element. Must be an integer from 0 to 2^16-1 -->
-    <buildId>47</buildId>
+    <buildId>54</buildId>
     <packageLocale>ru,pl</packageLocale>
 
     <!-- A string value (such as "v1", "2.5", or "Alpha 1") that represents
@@ -184,6 +184,17 @@
         <filter>
             <action>doctorrokter.BBTunnel.OPENPROFILE</action>
             <mime-type>text/plain</mime-type>
+        </filter>
+        <!-- A received Taildrop file: its notification opens it (docs/TAILSCALE.md section 11d). -->
+        <filter>
+            <action>doctorrokter.BBTunnel.OPENTAILDROP</action>
+            <mime-type>text/plain</mime-type>
+        </filter>
+        <!-- "Share -> Tunnel": a file shared from another app goes to Taildrop's target list. -->
+        <filter>
+            <action>bb.action.SHARE</action>
+            <mime-type>*</mime-type>
+            <property var="uris" value="file://" />
         </filter>
         <!-- "Open in Tunnel": a WireGuard / AmneziaWG .conf, or an AmneziaVPN key as its app saves
              one (.vpn), from the file manager, a mail or a messenger lands on the import sheet

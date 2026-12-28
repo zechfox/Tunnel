@@ -34,6 +34,7 @@
 
 typedef struct bt_ts bt_ts;
 struct bt_drive;
+struct bt_taildrop_event;
 
 typedef struct {
     void* ctx;
@@ -63,6 +64,9 @@ typedef struct {
     /* The login by a link (TAILSCALE.md section 11b): control gave a new link, or the login went
      * through and there is none - the clients are to be told (bt_ts_describe's auth_url). */
     void (*login_link)(void* ctx);
+
+    /* Taildrop (TAILSCALE.md section 11d): a file arrived or an outgoing send finished. */
+    void (*taildrop_event)(void* ctx, const struct bt_taildrop_event* ev);
 } bt_ts_hooks;
 
 typedef enum {
@@ -134,5 +138,15 @@ int    bt_ts_quad100(bt_ts* ts, const uint8_t* pkt, size_t len, uint64_t now);
 void   bt_ts_drive_describe(const bt_ts* ts, bt_writer* w);
 size_t bt_ts_drive_peer_count(const bt_ts* ts);
 void   bt_ts_drive_peer_put(const bt_ts* ts, size_t i, bt_writer* w);
+
+/* Taildrop (section 11d): targets, sending a file and counts for status. */
+size_t bt_ts_drop_target_count(const bt_ts* ts);
+void   bt_ts_drop_target_put(const bt_ts* ts, size_t i, bt_writer* w);
+int    bt_ts_drop_send(bt_ts* ts, const char* target, const char* path, char* err, size_t errlen);
+size_t bt_ts_drop_sending(const bt_ts* ts);
+size_t bt_ts_drop_receiving(const bt_ts* ts);
+int    bt_ts_drop_file_sharing(const bt_ts* ts);
+size_t bt_ts_drop_dir(const bt_ts* ts, char* out, size_t cap);
+uint64_t bt_ts_drop_min_free(const bt_ts* ts);
 
 #endif /* BT_TAILSCALE_H */

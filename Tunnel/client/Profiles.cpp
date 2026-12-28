@@ -56,7 +56,10 @@ Profile::Profile(const QString& id, QObject* parent) :
         m_detailsLoaded(false),
         m_driveShare(false),
         m_driveAccess(false),
-        m_drivePort(0)
+        m_drivePort(0),
+        m_fileSharing(false),
+        m_dropSending(0),
+        m_dropReceiving(0)
 {
 }
 
@@ -130,6 +133,17 @@ void Profile::setTunnel(const QVariantMap& data)
                 emit driveChanged();
             }
         }
+        {
+            const bool sharing = str(data, "drop_file_sharing") == QLatin1String("1");
+            const int sending = str(data, "drop_sending").toInt();
+            const int receiving = str(data, "drop_receiving").toInt();
+            if (sharing != m_fileSharing || sending != m_dropSending || receiving != m_dropReceiving) {
+                m_fileSharing = sharing;
+                m_dropSending = sending;
+                m_dropReceiving = receiving;
+                emit dropChanged();
+            }
+        }
     }
     const QString was = m_state;
     const QString reason = str(data, "reason");
@@ -143,15 +157,20 @@ void Profile::setTunnel(const QVariantMap& data)
     m_detail = detail;
     m_holdsDns = dns;
     if (state == QLatin1String("down") && (!m_tailnet.isEmpty() || !m_nodes.isEmpty() || !m_drivePeers.isEmpty() ||
-            m_driveShare || m_driveAccess || m_drivePort != 0)) {
+            !m_dropTargets.isEmpty() || m_driveShare || m_driveAccess || m_drivePort != 0 ||
+            m_fileSharing || m_dropSending != 0 || m_dropReceiving != 0)) {
         m_tailnet.clear();
         m_nodes.clear();
         m_drivePeers.clear();
+        m_dropTargets.clear();
         m_driveShare = m_driveAccess = false;
         m_drivePort = 0;
+        m_fileSharing = false;
+        m_dropSending = m_dropReceiving = 0;
         emit tailnetChanged();
         emit nodesChanged();
         emit driveChanged();
+        emit dropChanged();
     }
     if (state == QLatin1String("down") && (m_rx != 0 || m_tx != 0 || m_handshake != 0 || !m_endpointNow.isEmpty())) {
         m_rx = 0;
@@ -271,6 +290,38 @@ void Profile::setDrivePeers(const QVariantList& items)
     if (out != m_drivePeers) {
         m_drivePeers = out;
         emit driveChanged();
+    }
+}
+
+void Profile::setTaildrop(const QVariantMap& reply)
+{
+    const bool sharing = str(reply, "file_sharing") == QLatin1String("1");
+    const int sending = str(reply, "sending").toInt();
+    const int receiving = str(reply, "receiving").toInt();
+    if (sharing != m_fileSharing || sending != m_dropSending || receiving != m_dropReceiving) {
+        m_fileSharing = sharing;
+        m_dropSending = sending;
+        m_dropReceiving = receiving;
+        emit dropChanged();
+    }
+}
+
+void Profile::setDropTargets(const QVariantList& items)
+{
+    QVariantList out;
+    for (int i = 0; i < items.size(); ++i) {
+        const QVariantMap item = items.at(i).toMap();
+        QVariantMap t;
+        t.insert(QString::fromLatin1("name"), str(item, "name"));
+        t.insert(QString::fromLatin1("address"), str(item, "address"));
+        t.insert(QString::fromLatin1("port"), str(item, "port").toInt());
+        t.insert(QString::fromLatin1("online"), str(item, "online"));
+        t.insert(QString::fromLatin1("id"), str(item, "node_id"));
+        out.append(t);
+    }
+    if (out != m_dropTargets) {
+        m_dropTargets = out;
+        emit dropChanged();
     }
 }
 
@@ -398,6 +449,30 @@ void ProfileList::onReplied(int id, const QString& cmd, const QVariantMap& reply
         }
         return;
     }
+    if (m_dropRequests.contains(id)) {
+        Profile* p = profile(m_dropRequests.take(id));
+        if (p && code == 0) {
+            p->setTaildrop(reply);
+        }
+        return;
+    }
+    if (m_dropTargetRequests.contains(id)) {
+        Profile* p = profile(m_dropTargetRequests.take(id));
+        if (p) {
+            p->setDropTargets(code == 0 ? items : QVariantList());
+        }
+        return;
+    }
+    if (m_dropCommands.contains(id)) {
+        const QString profileId = m_dropCommands.take(id);
+        if (code != 0) {
+            emit failed(cmd, code, error);
+        } else {
+            loadTaildrop(profileId);
+            loadDropTargets(profileId);
+        }
+        return;
+    }
 
     if (cmd == QLatin1String("profile.list")) {
         m_refreshing = false;
@@ -454,6 +529,18 @@ void ProfileList::onEvent(const QString& kind, const QVariantMap& data)
             return;
         }
         p->setTunnel(data);
+    } else if (kind == QLatin1String("taildrop")) {
+        const QString profile = str(data, "profile");
+        emit taildropEvent(data);
+        if (str(data, "action") == QLatin1String("received")) {
+            emit fileReceived(profile, str(data, "name"), str(data, "path"), str(data, "peer"));
+        } else {
+            Profile* p = this->profile(profile);
+            if (p) {
+                loadTaildrop(profile);
+                loadDropTargets(profile);
+            }
+        }
     } else if (kind == QLatin1String("stats")) {
         Profile* p = profile(str(data, "profile"));
         if (p) {
@@ -772,6 +859,38 @@ void ProfileList::loadDrivePeers(const QString& id)
     const int request = m_client->send(QString::fromLatin1("tailscale.drive.peers"), args);
     if (request > 0) {
         m_drivePeerRequests.insert(request, id);
+    }
+}
+
+void ProfileList::loadTaildrop(const QString& id)
+{
+    QVariantMap args;
+    args.insert(QString::fromLatin1("profile"), id);
+    const int request = m_client->send(QString::fromLatin1("tailscale.taildrop.get"), args);
+    if (request > 0) {
+        m_dropRequests.insert(request, id);
+    }
+}
+
+void ProfileList::loadDropTargets(const QString& id)
+{
+    QVariantMap args;
+    args.insert(QString::fromLatin1("profile"), id);
+    const int request = m_client->send(QString::fromLatin1("tailscale.taildrop.targets"), args);
+    if (request > 0) {
+        m_dropTargetRequests.insert(request, id);
+    }
+}
+
+void ProfileList::sendFile(const QString& id, const QString& path, const QString& to)
+{
+    QVariantMap args;
+    args.insert(QString::fromLatin1("profile"), id);
+    args.insert(QString::fromLatin1("file"), path);
+    args.insert(QString::fromLatin1("to"), to);
+    const int request = m_client->send(QString::fromLatin1("tailscale.taildrop.send"), args);
+    if (request > 0) {
+        m_dropCommands.insert(request, id);
     }
 }
 
