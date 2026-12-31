@@ -1,6 +1,6 @@
 # Tunnel
 
-A VPN client for rooted BlackBerry 10 phones: WireGuard, AmneziaWG and Tailscale (with Taildrive folder sharing and Taildrop files), on an engine of its own. Current version: 1.5.0.
+A VPN client for rooted BlackBerry 10 phones: WireGuard, AmneziaWG and Tailscale (with Taildrive folder sharing and Taildrop files), on an engine of its own. Current version: 1.6.0.
 
 **Published as is. There is no support: issues and pull requests are closed on purpose. Take it, fork it, do
 whatever you want with it.**
@@ -56,8 +56,8 @@ request (`.github/workflows/ci.yml`). The `.bar` and its `SHA256SUMS.txt` are up
 
 To publish a release, bump `<versionNumber>` in `Tunnel/BBTunnel/bar-descriptor.xml`, commit, then push a matching tag:
 
-    git tag v1.5.0
-    git push origin v1.5.0
+    git tag v1.6.0
+    git push origin v1.6.0
 
 The workflow checks that the tag matches the descriptor version, builds with `build-bar.sh -e production`, and attaches
 the `.bar` and checksums to a GitHub Release. A manual `workflow_dispatch` run builds the artifact without releasing.
