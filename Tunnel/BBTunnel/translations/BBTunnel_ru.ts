@@ -365,6 +365,10 @@
         <source>Your tailnet&apos;s devices - a NAS behind any router, a computer - by their 100.x addresses, from anywhere. Add a profile, choose Tailscale, and log in one of two ways. By a link: the phone shows a login link and its QR code - open it on a computer or another phone and log in with your Tailscale account; the login expires in 180 days unless the expiry is turned off for the device in the admin console. With an auth key: in the Tailscale admin console on a computer, Settings, Keys, Generate auth key; not ephemeral, pre-approved and with a tag (tag:phone, say) - the device then stays in the tailnet and its login never expires; paste the key or scan its QR code.</source>
         <translation>Устройства вашей сети (tailnet) - NAS за любым роутером, компьютер - по их адресам 100.x, откуда угодно. Добавьте профиль, выберите Tailscale и войдите одним из двух способов. По ссылке: телефон покажет ссылку для входа и её QR-код - откройте её на компьютере или другом телефоне и войдите своим аккаунтом Tailscale; вход истекает через 180 дней, если срок не отключён для устройства в админке. По ключу авторизации: в админке Tailscale на компьютере, Settings, Keys, Generate auth key; не временный (Ephemeral выключен), с предварительным одобрением (pre-approved) и с тегом (например, tag:phone) - тогда устройство остаётся в сети и вход не истекает; вставьте ключ или отсканируйте его QR-код.</translation>
     </message>
+    <message>
+        <source>Tailscale SSH, turned on in the profile, lets devices of the tailnet allowed by its SSH policy log in on port 22 of this phone's tailnet address without SSH keys. The phone's own sshd keeps answering on port 22.</source>
+        <translation>Tailscale SSH, включённый в профиле, позволяет устройствам сети, допущенным её политикой SSH, входить на порт 22 адреса телефона в сети Tailscale без SSH-ключей. Штатный sshd телефона по-прежнему отвечает на порту 22.</translation>
+    </message>
 </context>
 <context>
     <name>ImportSheet</name>
@@ -1328,6 +1332,22 @@
     <message>
         <source>The login link and its QR code are on the profile&apos;s page in Tunnel.</source>
         <translation>Ссылка для входа и её QR-код - на странице профиля в Tunnel.</translation>
+    </message>
+    <message>
+        <source>Tailscale SSH</source>
+        <translation>Tailscale SSH</translation>
+    </message>
+    <message>
+        <source>SSH to this phone</source>
+        <translation>SSH на этот телефон</translation>
+    </message>
+    <message>
+        <source>On: tailnet devices allowed by the SSH policy reach this phone on port 22 without SSH keys.</source>
+        <translation>Вкл.: устройства сети, допущенные политикой SSH, заходят на телефон по порту 22 без SSH-ключей.</translation>
+    </message>
+    <message>
+        <source>Off: the phone's own sshd still answers on port 22.</source>
+        <translation>Выкл.: штатный sshd телефона по-прежнему отвечает на порту 22.</translation>
     </message>
     <message>
         <source>Taildrive</source>

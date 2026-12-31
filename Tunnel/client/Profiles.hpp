@@ -74,6 +74,8 @@ class Profile: public QObject
     // tailscale.nodes (loadNodes): { name, addresses, online ("1", "0", "" unknown), expired, relay
     // (its home DERP region's number, 0 unknown), active, rx, tx } each, in the netmap's order.
     Q_PROPERTY(QVariantList nodes READ nodes NOTIFY nodesChanged)
+    // Tailscale SSH (docs/TAILSCALE.md section 11e): whether the profile's SSH server is on.
+    Q_PROPERTY(bool sshEnabled READ sshEnabled NOTIFY detailsChanged)
     // Taildrive (docs/TAILSCALE.md section 11f): the node attributes, our shares ({name, path}) and
     // the peers whose shares are reachable ({name, address, port, url}).
     Q_PROPERTY(bool driveShare READ driveShare NOTIFY driveChanged)
@@ -110,6 +112,7 @@ public:
     bool detailsLoaded() const { return m_detailsLoaded; }
     QVariantMap tailnet() const { return m_tailnet; }
     QVariantList nodes() const { return m_nodes; }
+    bool sshEnabled() const { return m_details.value(QString::fromLatin1("ssh")).toString() == QLatin1String("1"); }
     bool driveShare() const { return m_driveShare; }
     bool driveAccess() const { return m_driveAccess; }
     int drivePort() const { return m_drivePort; }
@@ -228,6 +231,9 @@ public:
     // tailscale.nodes into the profile's nodes: a page asks while it is open (the daemon answers
     // only while the tunnel is up - else the list empties).
     Q_INVOKABLE void loadNodes(const QString& id);
+    // Tailscale SSH (section 11e): on or off (profile.update ssh=1|0); 0 when the request could not
+    // be sent. A running tunnel picks it up at once (the daemon reloads the profile).
+    Q_INVOKABLE bool setSsh(const QString& id, bool on);
     // Taildrive: shares of the profile, adding/removing one, and the peers whose shares are reachable.
     Q_INVOKABLE void loadDrive(const QString& id);
     Q_INVOKABLE void addDriveShare(const QString& id, const QString& name, const QString& path);

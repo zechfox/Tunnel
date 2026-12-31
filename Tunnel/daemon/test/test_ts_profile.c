@@ -150,6 +150,25 @@ TEST(test_round_trip)
     CHECK(strcmp(q.auth_key, p.auth_key) == 0);
     CHECK(!q.registered && !q.has_old_node && !q.has_server);
 
+    /* Tailscale SSH: off by default; enabling makes an Ed25519 host key once and keeps it. */
+    CHECK(!p.ssh && !p.has_ssh_host_key);
+    REQUIRE(ts_profile_ssh_enable(&p, &RNG));
+    CHECK(p.ssh && p.has_ssh_host_key);
+    {
+        wg_key first = p.ssh_host_key;
+        p.ssh = 0;
+        REQUIRE(ts_profile_ssh_enable(&p, &RNG));
+        CHECK_MEM(&p.ssh_host_key, &first, sizeof(wg_key));
+    }
+    n = ts_profile_format(&p, text, sizeof(text));
+    REQUIRE(n > 0);
+    CHECK(strstr(text, "ssh=1\n") != NULL);
+    CHECK(strstr(text, "ssh_host_key=") != NULL);
+    REQUIRE(ts_profile_parse(&q, text, n));
+    CHECK(q.ssh && q.has_ssh_host_key);
+    CHECK_MEM(&q.ssh_host_key, &p.ssh_host_key, sizeof(wg_key));
+    p.ssh = 0;
+
     /* Wiped: not a byte of it left, the auth key included. */
     ts_profile_wipe(&q);
     CHECK(all_zero(&q, sizeof(q)));
@@ -300,6 +319,9 @@ TEST(test_broken)
         { "registered=1", "registered=1\ncontrol_addr=not.an.address" },
         { "registered=1", "registered=1\nhostname=-bad" },
         { "registered=1", "registered=1\nhostname=two words" },
+        { "registered=1", "registered=1\nssh=1" },
+        { "registered=1", "registered=1\nssh=2" },
+        { "registered=1", "registered=1\nssh_host_key=zz" },
         { "registered=1", "registered=1\ntailnet=a\\nb" },
         { "registered=1", "registered=1\ntailnet=a\x7f" "b" },
         { "registered=1", "registered=1\naddress=100.64.0.1/33" },

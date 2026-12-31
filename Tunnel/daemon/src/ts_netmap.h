@@ -93,6 +93,7 @@
 #define TS_NM_ARENA             (128u << 10)    /* names and prefixes of the peers */
 
 #define TS_NODE_NAME_MAX        254             /* an FQDN with its trailing dot */
+#define TS_NODE_STABLE_MAX      63              /* StableID kept for SSH principals */
 #define TS_NODE_ADDRS_MAX       8               /* Tailscale and Headscale give one IPv4 and one IPv6 */
 #define TS_NODE_ALLOWED_MAX     1024            /* subnet routers and app connectors carry more */
 #define TS_NM_DOMAIN_MAX        255
@@ -155,6 +156,7 @@ int ts_key_parse(const char* s, size_t len, const char* prefix, uint8_t out[32])
 #define TS_NODE_DISABLE_RELAY_CLIENT 0x2000 /* Node.CapMap: disable-relay-client */
 #define TS_NODE_DISABLE_RELAY_SERVER 0x4000 /* Node.CapMap: disable-relay-server */
 #define TS_NODE_PEER_RELAY      0x8000      /* Hostinfo.PeerRelay: willing to relay for peers */
+#define TS_NODE_CAP_SSH         0x10000     /* Node.CapMap/Capabilities: https://tailscale.com/cap/ssh */
 
 typedef struct {
     int64_t   id;                       /* NodeID */
@@ -165,7 +167,8 @@ typedef struct {
     wg_key    disco;                    /* all zero: none */
     ts_time   key_expiry;               /* zero time: never */
     ts_time   last_seen;                /* with TS_NODE_SEEN */
-    uint16_t  flags;                    /* TS_NODE_* */
+    uint32_t  flags;                    /* TS_NODE_* */
+    char      stable[TS_NODE_STABLE_MAX + 1];   /* StableID, for SSH principals ("" = absent) */
     uint16_t  n_addrs;                  /* Addresses: ts_node_addrs */
     uint16_t  n_allowed;                /* AllowedIPs after upgradeNode: ts_node_allowed */
     uint16_t  name_len;                 /* Name: ts_node_name */
@@ -186,6 +189,7 @@ typedef struct {
     char      name[TS_NODE_NAME_MAX + 1];
     size_t    name_len;
     int       name_ok;                  /* fits and has no NUL */
+    int       stable_ok;                /* StableID fits and has no NUL */
     wg_prefix addrs[TS_NODE_ADDRS_MAX];
     size_t    n_addrs;                  /* as many as the message had - may exceed the array */
     wg_prefix allowed[TS_NODE_ALLOWED_MAX];
@@ -297,6 +301,96 @@ typedef struct {
     unsigned      left_out;
 } ts_dnsconf;
 
+/* --- Tailscale SSH: MapResponse.SSHPolicy and UserProfiles (docs/TAILSCALE.md section 11e) --- */
+
+/*
+ * SSHPolicy is control's policy for incoming SSH connections (tailcfg.SSHPolicy): an ordered list
+ * of rules, the first whose principals match and whose sshUsers map the requested user decides.
+ * Strings live in a small arena (`str`, offset 0 is ""). Like DNSConfig, a message that carries
+ * SSHPolicy replaces it whole; a message without it keeps what we had, and a new map session
+ * starts with none. UserProfiles are applied by ID across the session (mapSession.lastUserProfile).
+ */
+#define TS_SSH_RULES_MAX        32
+#define TS_SSH_PRINCIPALS_MAX   8
+#define TS_SSH_USERS_MAX        16
+#define TS_SSH_ACCEPT_ENV_MAX   8
+#define TS_SSH_ENV_MAX          63
+#define TS_SSH_USER_MAX         63
+#define TS_SSH_MESSAGE_MAX      511
+#define TS_SSH_URL_MAX          511
+#define TS_SSH_STR_MAX          4096
+#define TS_NM_USERS_MAX         64
+#define TS_NM_LOGIN_MAX         127
+
+typedef struct {
+    uint8_t  any;                       /* Any: true */
+    uint8_t  ip_family;                 /* NodeIP parsed: 0 none, 4, or 6 */
+    uint8_t  ip[16];
+    uint16_t node;                      /* Node (StableID) offset in sshpolicy.str */
+    uint16_t login;                     /* UserLogin offset */
+} ts_ssh_principal;
+
+typedef struct {
+    uint8_t  has_action;
+    uint8_t  reject, accept, allow_agent, allow_local_fwd, allow_remote_fwd;
+    int64_t  session_duration_ns;
+    uint16_t message;                   /* Message offset */
+    uint16_t hold;                      /* HoldAndDelegate URL offset */
+} ts_ssh_action;
+
+typedef struct {
+    uint16_t key;                       /* sshUsers key offset */
+    uint16_t value;                     /* local user (or "=") offset */
+} ts_ssh_user_map;
+
+typedef struct {
+    ts_time   expires;                  /* RuleExpires; zero = never */
+    uint8_t   has_expires;
+    uint8_t   n_principals;
+    uint8_t   n_users;
+    uint8_t   n_accept_env;
+    uint16_t  accept_env;               /* offset: n_accept_env NUL-terminated names back to back */
+    ts_ssh_principal principals[TS_SSH_PRINCIPALS_MAX];
+    ts_ssh_user_map  users[TS_SSH_USERS_MAX];
+    ts_ssh_action    action;
+} ts_ssh_rule;
+
+typedef struct {
+    int          present;               /* an SSHPolicy came this session (rules may be empty) */
+    int          truncated;             /* some rule/principal/user left out (our limits) */
+    size_t       n_rules;
+    ts_ssh_rule  rules[TS_SSH_RULES_MAX];
+    char         str[TS_SSH_STR_MAX];
+    size_t       str_used;
+} ts_sshpolicy;
+
+typedef struct {
+    int64_t id;
+    char    login[TS_NM_LOGIN_MAX + 1];
+} ts_user_profile;
+
+/* The verdict of ts_netmap_ssh_eval. */
+typedef enum {
+    TS_SSH_NONE = 0,                    /* no policy, or no rule matched */
+    TS_SSH_ACCEPT,
+    TS_SSH_REJECT,                      /* a rule with Action.Reject matched */
+    TS_SSH_REJECT_USER,                 /* a principal matched but sshUsers did not map the user */
+    TS_SSH_HOLD                         /* Action.HoldAndDelegate: ask control at hold_url */
+} ts_ssh_verdict;
+
+typedef struct {
+    ts_ssh_verdict verdict;
+    char     local_user[TS_SSH_USER_MAX + 1];   /* mapped local user ("=" left as "=" + equal_map) */
+    int      equal_map;
+    char     message[TS_SSH_MESSAGE_MAX + 1];
+    char     hold_url[TS_SSH_URL_MAX + 1];
+    uint64_t session_duration_ns;
+    uint8_t  allow_agent, allow_local_fwd, allow_remote_fwd;
+    int64_t  peer_id;                   /* the node at addr (NodeID), for HoldAndDelegate URLs */
+    size_t   n_accept_env;
+    char     accept_env[TS_SSH_ACCEPT_ENV_MAX][TS_SSH_ENV_MAX + 1];
+} ts_ssh_eval;
+
 /* --- packet filter capabilities (Taildrive: docs/TAILSCALE.md section 11f) ------------------ */
 
 /*
@@ -371,6 +465,7 @@ typedef enum {
 #define TS_NM_CHANGED_RESET     0x10        /* a session's first message replaced everything */
 #define TS_NM_CHANGED_DNS       0x20        /* DNSConfig came (or a reset dropped it) */
 #define TS_NM_CHANGED_FILTER    0x40        /* PacketFilter/PacketFilters came */
+#define TS_NM_CHANGED_SSH       0x80        /* SSHPolicy or UserProfiles came */
 
 typedef struct {
     int           keepalive;            /* a KeepAlive: nothing else applied */
@@ -379,6 +474,7 @@ typedef struct {
     unsigned      peers_dropped;        /* peers of this message left out (limits) */
     unsigned      derp_dropped;         /* DERP regions, nodes or scores left out */
     unsigned      filter_dropped;       /* Taildrive filter rules beyond the limits */
+    unsigned      ssh_dropped;          /* SSH rules, principals, users or profiles left out (limits) */
     int           has_control_time;
     ts_time       control_time;         /* ControlTime: control's clock, for the expiry check */
     ts_netmap_err err;                  /* why the message was refused */
@@ -398,6 +494,9 @@ typedef struct {
     char        domain[TS_NM_DOMAIN_MAX + 1];
     ts_derpmap  derp;
     ts_dnsconf  dns;
+    ts_sshpolicy ssh;
+    ts_user_profile users[TS_NM_USERS_MAX];
+    size_t          n_users;
     ts_named_filter filters[TS_NM_FILTERS_MAX];
     size_t          n_filters;
 
@@ -488,6 +587,8 @@ size_t ts_netmap_online(const ts_netmap* nm, const ts_node** out, size_t cap);
 const char*      ts_node_name(const ts_netmap* nm, const ts_node* n);
 const wg_prefix* ts_node_addrs(const ts_netmap* nm, const ts_node* n);
 const wg_prefix* ts_node_allowed(const ts_netmap* nm, const ts_node* n);
+/* Its StableID ("n..." from Node.StableID), "" when none was kept. */
+const char*      ts_node_stable(const ts_node* n);
 
 /* 1 online, 0 offline, -1 unknown (control did not say). */
 int ts_node_online(const ts_node* n);
@@ -535,6 +636,25 @@ int ts_node_expired(const ts_node* n, ts_time now);
 /* The name to show, as InitDisplayNames makes it: Name without the tailnet's MagicDNS suffix
  * (taken from our own Name) and without the trailing dot. Its length; "" when there is none. */
 size_t ts_node_display_name(const ts_netmap* nm, const ts_node* n, char* out, size_t cap);
+
+/* --- SSH policy queries (docs/TAILSCALE.md section 11e) ---------------------------------- */
+
+/* Our node's capability tailscale.com/cap/ssh (the tailnet has Tailscale SSH enabled). */
+int ts_netmap_self_ssh_cap(const ts_netmap* nm);
+
+/* How many SSH rules the current policy holds. */
+size_t ts_netmap_ssh_rule_count(const ts_netmap* nm);
+
+/*
+ * Evaluates control's SSHPolicy for a connection from `addr` (4 or 16 bytes) as `ssh_user` at
+ * `now`, the way tailssh's evalSSHPolicy does: the node at addr and its user profile from the
+ * netmap, the first rule whose principal matches and whose sshUsers maps the requested user. Rules
+ * with a "=" mapping return "=" with equal_map set (the caller looks the local user up and refuses
+ * root); a rule with Action.Reject matches without needing sshUsers. Fill `out` (must not be NULL);
+ * returns out->verdict.
+ */
+ts_ssh_verdict ts_netmap_ssh_eval(const ts_netmap* nm, int family, const uint8_t* addr,
+                                  const char* ssh_user, ts_time now, ts_ssh_eval* out);
 
 /* --- routing: which peer an address belongs to ------------------------------------------- */
 

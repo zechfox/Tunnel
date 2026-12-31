@@ -38,8 +38,9 @@ development; сервер управления - официальный. Что 
 - Во всех сборках, для любой своей сети на официальном сервере.
 
 **Не в первой версии:** ссылка входа, прямые пути (disco, STUN, проброс портов), exit node (весь трафик через
-узел сети), MagicDNS (§8), Taildrop, Tailscale SSH, tailnet lock, фильтр пакетов со стороны сервера, свой
-сервер управления для других людей. Всё это - доработки поверх того же клиента.
+узел сети), MagicDNS (§8), Taildrop, Tailscale SSH (§11e), tailnet lock, фильтр пакетов со стороны сервера,
+свой сервер управления для других людей. Всё это - доработки поверх того же клиента (MagicDNS, Taildrop,
+Taildrive и Tailscale SSH уже сделаны - §8a, §11d, §11f, §11e).
 
 ## 2. Сервер управления
 
@@ -319,7 +320,8 @@ Tailscale, стенд, тесты. Приложение не меняется (�
   ходить через Франкфурт до NAS, который у меня дома»).
 - **Ссылка входа** (AuthURL, текстом и QR) - когда Tailscale пойдёт к пользователям.
 - **Exit node** - весь трафик через узел сети: тот же конфликт «весь трафик», что у полных профилей (APP §3).
-- **Taildrop**, **SSH**, **tailnet lock** - по запросу. MagicDNS сделан (§8a), split DNS тоже (§8a, 0.2.0).
+- **Taildrop** (§11d), **Tailscale SSH** (§11e), **Taildrive** (§11f) - сделаны; **tailnet lock** - нет
+  (и не нужен). MagicDNS сделан (§8a), split DNS тоже (§8a, 0.2.0).
 
 ## 11a. Прямые пути - проект (на утверждение, 2026-10-16)
 
@@ -683,16 +685,52 @@ High), круглый «бейдж» на верхнем крае подложк
 порог свободного места 200 МБ; (4) теговый телефон - через grant в ACL (опишем строку). **Объём:** 5-7
 дней.
 
-## 11e. SSH к телефону - предложение (на обсуждение, 2026-10-23)
+## 11e. Tailscale SSH к телефону - сделан (2026-12-31)
 
-Tailscale SSH - свой SSH-сервер в клиенте (ключи не нужны, права - политикой `ssh` в ACL). Для нас это
-полноценный SSH-сервер на C с оболочкой - от root (демон root) - в сеть: большой объём и главный риск
-проекта. **Предлагаю не делать:** root-sshd телефона слушает все адреса (`ListenAddress` не задан, bb-shared
-README) - значит, по адресу телефона в tailnet (100.114.0.124:22) SSH уже доступен с любого устройства
-сети по ключу, как по Wi-Fi. **Проверено 2026-10-23 (сборка 31):** `netstat -an` на телефоне - `*.22` и
-`tcp6 *.22` в LISTEN, то есть и на 100.x tailnet. Следствие: SSH телефона виден каждому устройству сети -
-доступ ограничивают ключи sshd и ACL tailnet. Если нужен вход именно «по аккаунту Tailscale» - обсудим
-отдельно: какой пользователь, какая оболочка, какие права.
+Цель: входить на телефон с устройств tailnet так же, как в официальном клиенте с `tailscale up --ssh` -
+без SSH-ключей, по личности узла в tailnet и политике `ssh` в ACL. Включение - в профиле Tailscale
+(`profile.import`/`profile.update ssh=1`, приложение: переключатель «SSH to this phone» на странице
+профиля); по умолчанию выключено.
+
+**Как у Tailscale (эталон 1.102.5, `ssh/tailssh`, `ipn/ipnlocal/netstack.go`):**
+- **Порт 22 на адресах tailnet забирает демон**, а не ядро/root-sshd: входящий IP-пакет из туннеля
+  (`up_deliver` в `bt_tunnel.c`) для своего адреса и порта 22 проходит через свой минимальный
+  TCP-конечный автомат (`bt_ssh.c`, SYN/ACK, окно, повторы, FIN), SSH-сервер работает поверх него.
+  Поэтому штатный root-`sshd` телефона на `*:22` продолжает работать для Wi-Fi/USB и локальных
+  подключений: два слушателя на одном порту не конфликтуют, потому что демон порт не занимает.
+  Пакеты порта 22 без узла в netmap или без включённого SSH отбрасываются/уходят в tun как раньше.
+- **SSH-2** (`bt_ssh.c`): curve25519-sha256, ключ узла `ssh-ed25519` (Ed25519-семя в профиле,
+  `ssh_host_key`, переживает перезапуск и выключение SSH; публичная строка - в `Hostinfo.sshHostKeys`),
+  aes128-ctr, hmac-sha2-256, none-сжатие. Аутентификация - `none` (или `password`/`publickey` для
+  капризных клиентов): ключи не проверяются, личность даёт адрес источника в netmap (`WhoIs`),
+  как у tailssh. Есть `pty-req`, `shell`, `exec`, `env` (по `acceptEnv` правила), `window-change`,
+  `signal`, `exit-status`, потоки stdin/stdout/stderr и окна; SFTP, переадресация портов и агент не
+  сделаны.
+- **Политика** (`ts_netmap`): разбираются `MapResponse.SSHPolicy` (`rules`: `principals` по
+  `node`/`nodeIP`/`userLogin`/`any`, `sshUsers` с `"*"` и `"="`, `action` `accept`/`reject`/
+  `holdAndDelegate`/`message`/длительность/разрешения, `acceptEnv`, `ruleExpires`) и
+  `UserProfiles` (по ID, как `mapSession.lastUserProfile`), плюс `Node.StableID` и
+  `cap/ssh`. Первое подходящее правило решает; локальный пользователь - из `sshUsers`, с проверкой
+  `getpwnam` и запретом root для `"="`; `nodeIP`/`userLogin`/`node` сравниваются как в `evalSSHPolicy`.
+- **Check mode** (`holdAndDelegate`): URL раскрывается (`$SRC_NODE_ID`, `$DST_NODE_ID`, `$SSH_USER`,
+  `$LOCAL_USER`, `$SRC_NODE_IP`, `$DST_NODE_IP`), GET идёт по существующему control-соединению
+  (`bt_tsc_get`), ответ - следующий `SSHAction` JSON; до `accept`/`reject` клиент ждёт, ошибки/обрывы
+  повторяются через 10 с.
+- **Хранение и команды:** `ssh=1` и `ssh_host_key` - в `<id>.conf` профиля; в `profile.get` -
+  `ssh`, `ssh_host_key`; `tailscale.ssh.get profile=` - `ssh`, `ssh_cap`, `ssh_rules`, `ssh_enabled`,
+  `ssh_listening`, `ssh_port`, `ssh_conns`, `ssh_sessions`, `ssh_host_key`; в `status`/`event=tunnel` -
+  те же `ssh*`; живое переключение `profile.update ssh=0|1` (без перезапуска туннеля), live-сессии при
+  выключении закрываются. В GUI - переключатель и строка ключа хоста.
+- **Проверка:** `daemon/test/test_ssh.c` - политика/политика-ошибки/UserProfiles/host key и настоящий
+  OpenSSH-клиент через userspace TCP/IP: exec, PTY, check mode с подставным hook, reject, отказ в
+  сессии при запрете; сырой обмен - IPv4-пакеты tailnet, порт 22 демона. Стенд/телефон: официальный
+  сервер выдаёт `SSHPolicy`/`cap/ssh` только при включённой Tailscale SSH в админке сети и
+  `Hostinfo.sshHostKeys`; на Headscale стенда политика SSH не проверялась (стенд SSH-политику не
+  раздаёт).
+
+**Ограничения:** одно SSH-соединение = одна сессия; без SFTP/agent/port forwarding; без rekey и без
+сжатия; IPv4/IPv6 клиентские пакеты поддержаны, но проверены тестом на IPv4; при выключенном SSH
+порт 22 tailnet снова отдаётся штатному `sshd` (как раньше).
 
 ## 11f. Taildrive - файлы по tailnet - сделан (демон 1.2.0)
 

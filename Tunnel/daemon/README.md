@@ -27,11 +27,13 @@ Root-демон `bbtunneld`: владеет `/dev/tunN`, ставит маршр
 | `src/ts_geneve.{h,c}` | заголовок Geneve (8 байт) для пакетов peer relay: протокол disco/WireGuard, VNI, бит control |
 | `src/ts_path.{h,c}` | прямой путь к одному узлу без ввода-вывода: кандидаты, пинги, лучший адрес, доверие, heartbeat - правила magicsock `endpoint.go` |
 | `src/bt_ts_control.{h,c}`, `src/bt_ts_relay.{h,c}`, `src/bt_tailscale.{h,c}` | клиент Tailscale в цикле демона: соединение с control, соединения DERP и замер домашнего региона, netmap -> пиры движка (TAILSCALE.md); peer relay - клиент (Allocate/Bind/Ping через узел-ретранслятор) и сервер (UDP-порт из `relay_port=`) |
+| `src/bt_ssh.{h,c}` | Tailscale SSH (TAILSCALE.md §11e): userspace TCP-конечный автомат на порту 22 адресов tailnet, SSH-2 (curve25519-sha256, ssh-ed25519, aes128-ctr, hmac-sha2-256), политика `SSHPolicy`/`UserProfiles` из netmap, check mode через control (`HoldAndDelegate`), shell/exec/PTY, stdin/stdout/stderr; host key - Ed25519-семя профиля |
 | `src/bt_ctl.{h,c}` | сокет управления: клиенты, все команды §3, события, статистика раз в секунду |
 | `src/main.c` | `bbtunneld`: аргументы, журнал применённого, один экземпляр, always-on, цикл на `poll` |
 | `src/btctl.c` | клиент сокета в командной строке: e2e-тесты и отладка на телефоне по SSH |
 | `test/test_*.c` | тесты по файлу; харнесс общий с движком (`../engine/test/test_util.h`) |
 | `test/test_fuzz.c` | мусор во всё, что приходит снаружи, под ASan/UBSan; другое зерно - `BT_FUZZ_SEED=<hex>` |
+| `test/test_ssh.c` | `ts_netmap` SSHPolicy/UserProfiles/host key; настоящий `ssh` против `bt_ssh` через userspace TCP/IP: exec, PTY, check mode, reject |
 | `test/live/dns_live.c` | `bt_lookup` через настоящий UDP против резолвера WSL, сверка с `getaddrinfo` |
 | `test/e2e/run.sh` | демон целиком в двух сетевых namespace против ядерного WireGuard и amneziawg-go |
 | `test/e2e/dns_stub.py` | DNS-сервер для e2e (A-записи из файла, только стандартная библиотека) |

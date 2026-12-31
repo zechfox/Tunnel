@@ -3,6 +3,7 @@
  */
 
 #include "bt_tailscale.h"
+#include "bt_ssh.h"
 #include "bt_log.h"
 #include "bt_taildrive.h"
 #include "bt_plat.h"
@@ -177,6 +178,15 @@ struct bt_ts {
 
     /* Taildrive (section 11f): shares, peer API and the local quad100 WebDAV view. */
     bt_drive*   drive;
+
+    /* Tailscale SSH (section 11e): the server, the listener, check-mode requests to control. */
+    bt_ssh*     ssh;
+    struct {
+        int active;
+        int token;
+        int req;
+    } ssh_holds[4];
+    unsigned    ssh_hold_seq;
 
     /* The login by a link (TAILSCALE.md section 11b): in memory only, never on disk or in the log. */
     char        auth_url[TS_REG_URL_MAX + 1];   /* the link control gave; "" - none */
@@ -411,17 +421,22 @@ static void fn_netmap(const bt_ts* ts, ts_profile* p)
 
 static size_t hostinfo(const bt_ts* ts, char* out, size_t cap)
 {
-    char net[64] = "", svc[256] = "";
+    char net[64] = "", svc[256] = "", sshk[192] = "";
     int n;
 
     if (ts->home > 0) snprintf(net, sizeof(net), ",\"NetInfo\":{\"PreferredDERP\":%lld}", (long long)ts->home);
     if (ts->drive) bt_drive_hostinfo_services(ts->drive, svc, sizeof(svc));
+    if (ts->prof.ssh && ts->prof.has_ssh_host_key) {
+        char auth[128];
+        if (bt_ssh_host_authorized(ts->prof.ssh_host_key.b, auth, sizeof(auth)))
+            snprintf(sshk, sizeof(sshk), ",\"sshHostKeys\":[\"%s\"]", auth);
+    }
     /* What microlink sends to the official server, which takes it: Linux as the OS family. */
     n = snprintf(out, cap,
                  "{\"OS\":\"linux\",\"OSVersion\":\"BlackBerry 10\",\"DeviceModel\":\"BlackBerry 10\","
-                 "\"Hostname\":\"%s\",\"GoArch\":\"arm\",\"App\":\"bbtunnel\"%s%s%s}",
+                 "\"Hostname\":\"%s\",\"GoArch\":\"arm\",\"App\":\"bbtunnel\"%s%s%s%s}",
                  ts->prof.hostname[0] ? ts->prof.hostname : TS_HOSTNAME_DEFAULT, svc,
-                 ts->relay_enabled ? ",\"PeerRelay\":true" : "", net);
+                 ts->relay_enabled ? ",\"PeerRelay\":true" : "", sshk, net);
     return n > 0 && (size_t)n < cap ? (size_t)n : 0;
 }
 
@@ -434,7 +449,7 @@ static size_t hostinfo(const bt_ts* ts, char* out, size_t cap)
 static void send_register(bt_ts* ts, int check, uint64_t now)
 {
     static char follow[2 * TS_REG_URL_MAX + 32];
-    char hi[768], auth[2 * TS_AUTHKEY_MAX + 32] = "", old[96] = "", key[2 * TS_AUTHKEY_MAX + 8];
+    char hi[1024], auth[2 * TS_AUTHKEY_MAX + 32] = "", old[96] = "", key[2 * TS_AUTHKEY_MAX + 8];
     int n;
 
     ts->req_register = 0;
@@ -584,7 +599,7 @@ static void endpoints_json(const bt_ts* ts, char* out, size_t cap)
  * endpoints: a stream takes neither since capver 68. */
 static int send_map(bt_ts* ts, int stream, uint64_t now)
 {
-    char hi[768], eps[64 * EPS_MAX + 64];   /* an IPv6 endpoint takes up to 56 with its quotes */
+    char hi[1024], eps[64 * EPS_MAX + 64];  /* an IPv6 endpoint takes up to 56 with its quotes */
     int n;
 
     if (!hostinfo(ts, hi, sizeof(hi))) return 0;
@@ -2908,6 +2923,9 @@ static void netmap_applied(bt_ts* ts, const ts_netmap_result* res, uint64_t now)
     if (ch & TS_NM_CHANGED_FILTER) BT_D("%s: packet filter changed (taildrive caps now %d/%d)", ts->tag,
                                         ts_netmap_self_drive_share(&ts->nm) ? 1 : 0,
                                         ts_netmap_self_drive_access(&ts->nm) ? 1 : 0);
+    if (ts->ssh) bt_ssh_sync(ts->ssh, now);
+    if (ts->ssh && (ch & (TS_NM_CHANGED_SSH | TS_NM_CHANGED_PEERS | TS_NM_CHANGED_SELF | TS_NM_CHANGED_RESET)))
+        bt_ssh_policy_changed(ts->ssh);
 }
 
 /* One message of the map stream: parsed, applied; a refused one ends the session, as in Go. */
@@ -2980,6 +2998,14 @@ static void on_open(void* ctx)
 static void on_lost(void* ctx, const char* why)
 {
     bt_ts* ts = (bt_ts*)ctx;
+    size_t hi;
+    for (hi = 0; hi < sizeof(ts->ssh_holds) / sizeof(ts->ssh_holds[0]); hi++) {
+        if (ts->ssh_holds[hi].active) {
+            int tok = ts->ssh_holds[hi].token;
+            ts->ssh_holds[hi].active = 0;
+            bt_ssh_hold_reply(ts->ssh, tok, 0, NULL, 0, bt_now_ns());
+        }
+    }
     ts->map_up = 0;
     ts->req_register = ts->req_map = 0;
     ts->checking = 0;
@@ -3078,12 +3104,90 @@ static void on_register(bt_ts* ts, int status, const uint8_t* body, size_t len, 
     start_map(ts, now);
 }
 
+/* HoldAndDelegate (section 11e): the URL control gave must be on our control server; the request
+ * goes over the control Noise connection as a GET. `path` is what bt_tsc_get takes. */
+static int ts_hold_path(const bt_ts* ts, const char* url, char* path, size_t cap)
+{
+    const char* p;
+    const char* slash;
+    char base[TS_URL_MAX + 32];
+    ts_url u;
+    size_t alen, blen;
+
+    if (strncmp(url, "https://", 8) == 0) p = url + 8;
+    else if (strncmp(url, "http://", 7) == 0) p = url + 7;
+    else return 0;
+    slash = strchr(p, '/');
+    if (!slash) return 0;
+    alen = (size_t)(slash - p);
+    if (!alen || alen > TS_HOST_MAX + 8) return 0;
+    blen = (size_t)snprintf(base, sizeof(base), "%s%.*s", strncmp(url, "https://", 8) == 0 ? "https://" : "http://",
+                            (int)alen, p);
+    if (blen >= sizeof(base) || !ts_url_parse(base, blen, &u)) return 0;
+    if (u.tls != ts->url.tls || u.port != ts->url.port || strcmp(u.host, ts->url.host) != 0) return 0;
+    if (strlen(slash) >= cap) return 0;
+    snprintf(path, cap, "%s", slash);
+    return 1;
+}
+
+static int ssh_send_pkt(void* ctx, const uint8_t* pkt, size_t len)
+{
+    bt_ts* ts = (bt_ts*)ctx;
+    wg_drop_reason why = WG_DROP_NONE;
+    uint64_t now;
+
+    if (!ts || !ts->dev || !pkt || !len) return 0;
+    now = bt_now_ns();
+    if (!wg_device_send(ts->dev, pkt, len, now, &why) && why == WG_DROP_NO_ROUTE) {
+        if (bt_ts_no_route(ts, pkt, len, now))
+            wg_device_send(ts->dev, pkt, len, now, &why);
+    }
+    return 1;
+}
+
+static int ssh_hold_request(void* ctx, const char* url)
+{
+    bt_ts* ts = (bt_ts*)ctx;
+    char path[1024];
+    size_t i;
+    int req, token;
+
+    if (!ts->ssh || ts->stopped || !bt_tsc_is_open(ts->ctl)) return 0;
+    if (!ts_hold_path(ts, url, path, sizeof(path))) {
+        BT_W("%s: ssh check URL is not on the control server: %.100s", ts->tag, url);
+        return 0;
+    }
+    for (i = 0; i < sizeof(ts->ssh_holds) / sizeof(ts->ssh_holds[0]); i++)
+        if (!ts->ssh_holds[i].active) break;
+    if (i == sizeof(ts->ssh_holds) / sizeof(ts->ssh_holds[0])) return 0;
+    req = bt_tsc_get(ts->ctl, path, BT_TSC_BODY, bt_now_ns());
+    if (!req) return 0;
+    if (++ts->ssh_hold_seq == 0) ts->ssh_hold_seq = 1;
+    token = (int)ts->ssh_hold_seq;
+    ts->ssh_holds[i].active = 1;
+    ts->ssh_holds[i].token = token;
+    ts->ssh_holds[i].req = req;
+    BT_I("%s: ssh: asking control about a login (%.100s)", ts->tag, path);
+    return token;
+}
+
 static void on_response(void* ctx, int req, int status, const uint8_t* body, size_t len, uint64_t retry_after)
 {
     bt_ts* ts = (bt_ts*)ctx;
     uint64_t now = bt_now_ns();
 
     if (ts->stopped) return;
+    {
+        size_t i;
+        for (i = 0; i < sizeof(ts->ssh_holds) / sizeof(ts->ssh_holds[0]); i++) {
+            if (ts->ssh_holds[i].active && ts->ssh_holds[i].req == req) {
+                int tok = ts->ssh_holds[i].token;
+                ts->ssh_holds[i].active = 0;
+                bt_ssh_hold_reply(ts->ssh, tok, status, body, len, now);
+                return;
+            }
+        }
+    }
     if (req == ts->req_register) {
         ts->req_register = 0;
         on_register(ts, status, body, len, retry_after, now);
@@ -3263,6 +3367,21 @@ bt_ts* bt_ts_start(const char* id, bt_store* store, wg_device* dev, const bt_ts_
         }
         bt_drive_set_netmap(ts->drive, &ts->nm);
     }
+    {
+        bt_ssh_hooks sh;
+        memset(&sh, 0, sizeof(sh));
+        sh.ctx = ts;
+        sh.send_pkt = ssh_send_pkt;
+        sh.hold = ssh_hold_request;
+        ts->ssh = bt_ssh_new(ts->tag, &sh);
+        if (!ts->ssh) {
+            snprintf(err, errlen, "out of memory (ssh)");
+            bt_ts_stop(ts);
+            return NULL;
+        }
+        bt_ssh_config(ts->ssh, ts->prof.ssh, ts->prof.ssh_host_key.b, ts->prof.has_ssh_host_key);
+        bt_ssh_set_netmap(ts->ssh, &ts->nm);
+    }
     cached_addresses(ts);
     bt_tsc_connect(ts->ctl, now);
     BT_I("%s: %s, node %.16s..., %s", ts->tag, ts->prof.control, ts->nodekey + 8,
@@ -3285,6 +3404,10 @@ void bt_ts_stop(bt_ts* ts)
     if (ts->drive) {
         bt_drive_free(ts->drive);
         ts->drive = NULL;
+    }
+    if (ts->ssh) {
+        bt_ssh_free(ts->ssh);
+        ts->ssh = NULL;
     }
     bt_tsc_free(ts->ctl);
     bt_relays_free(ts->relays);
@@ -3435,6 +3558,7 @@ int bt_ts_pollfds(bt_ts* ts, struct pollfd* out, int cap)
         n++;
     }
     if (ts->drive && n < cap) n += bt_drive_pollfds(ts->drive, out + n, cap - n);
+    if (ts->ssh && n < cap) n += bt_ssh_pollfds(ts->ssh, out + n, cap - n);
     return n;
 }
 
@@ -3442,6 +3566,7 @@ int bt_ts_owns(const bt_ts* ts, int fd)
 {
     return bt_tsc_owns(ts->ctl, fd) || bt_relays_owns(ts->relays, fd) ||
            (ts->drive && bt_drive_owns(ts->drive, fd)) ||
+           (ts->ssh && bt_ssh_owns(ts->ssh, fd)) ||
            (fd >= 0 && (fd == ts->dns_fd[0] || fd == ts->dns_fd[1] || fd == ts->udp || fd == ts->udp6 ||
                         fd == ts->relay_udp || fd == ts->relay_udp6));
 }
@@ -3455,6 +3580,7 @@ void bt_ts_io(bt_ts* ts, const struct pollfd* pfd)
     else if (pfd->fd >= 0 && (pfd->fd == ts->dns_fd[0] || pfd->fd == ts->dns_fd[1])) dns_receive(ts, pfd->fd);
     else if (bt_tsc_owns(ts->ctl, pfd->fd)) bt_tsc_io(ts->ctl, pfd, now);
     else if (ts->drive && bt_drive_owns(ts->drive, pfd->fd)) bt_drive_io(ts->drive, pfd, now);
+    else if (ts->ssh && bt_ssh_owns(ts->ssh, pfd->fd)) bt_ssh_io(ts->ssh, pfd, now);
     else bt_relays_io(ts->relays, pfd, now);
 }
 
@@ -3514,6 +3640,10 @@ uint64_t bt_ts_tick(bt_ts* ts, uint64_t now)
     if (d < next) next = d;
     if (ts->drive) {
         d = bt_drive_tick(ts->drive, now);
+        if (d < next) next = d;
+    }
+    if (ts->ssh) {
+        d = bt_ssh_tick(ts->ssh, now);
         if (d < next) next = d;
     }
     return next;
@@ -3638,6 +3768,8 @@ void bt_ts_describe(const bt_ts* ts, bt_writer* w)
     bt_put_u64(w, "nodes", ts_netmap_count(&ts->nm));
     bt_put_u64(w, "nodes_active", (uint64_t)active);
     if (ts->drive) bt_drive_describe(ts->drive, w);
+    if (ts->prof.ssh) bt_put(w, "ssh", "1");
+    if (ts->ssh) bt_ssh_describe(ts->ssh, w);
     if (ts->relay_enabled) bt_put_u64(w, "relay_port", ts->relay_udp_port);
     bt_put_u64(w, "relay_in", st.packets_in);
     bt_put_u64(w, "relay_out", st.packets_out);
@@ -3696,6 +3828,53 @@ void bt_ts_node_put(const bt_ts* ts, size_t i, bt_writer* w)
 void bt_ts_drive_reload(bt_ts* ts)
 {
     if (ts && ts->drive) bt_drive_reload(ts->drive);
+}
+
+void bt_ts_ssh_reload(bt_ts* ts)
+{
+    char* text;
+    size_t len;
+    ts_profile p;
+
+    if (!ts || ts->stopped) return;
+    text = bt_store_load_conf(ts->store, ts->id, &len);
+    if (text) {
+        if (ts_profile_parse(&p, text, len)) {
+            ts->prof.ssh = p.ssh;
+            ts->prof.ssh_host_key = p.ssh_host_key;
+            ts->prof.has_ssh_host_key = p.has_ssh_host_key;
+        }
+        bt_store_free_conf(text, len);
+        ts_profile_wipe(&p);
+    }
+    if (ts->ssh) {
+        bt_ssh_config(ts->ssh, ts->prof.ssh, ts->prof.ssh_host_key.b, ts->prof.has_ssh_host_key);
+        bt_ssh_set_netmap(ts->ssh, &ts->nm);
+        bt_ssh_sync(ts->ssh, bt_now_ns());
+    }
+    if (ts->map_up && bt_tsc_is_open(ts->ctl)) {
+        ts->lite_pending = 1;
+        ts->lite_at = bt_now_ns();
+    }
+    BT_I("%s: ssh %s", ts->tag, ts->prof.ssh ? "on" : "off");
+}
+
+int bt_ts_ssh_pkt(bt_ts* ts, const uint8_t* pkt, size_t len, uint64_t now_ns)
+{
+    return ts && ts->ssh ? bt_ssh_pkt_in(ts->ssh, pkt, len, now_ns) : 0;
+}
+
+void bt_ts_ssh_describe(const bt_ts* ts, bt_writer* w)
+{
+    if (!ts) return;
+    bt_put(w, "ssh", ts->prof.ssh ? "1" : "0");
+    bt_put(w, "ssh_cap", ts_netmap_self_ssh_cap(&ts->nm) ? "1" : "0");
+    bt_put_u64(w, "ssh_rules", ts_netmap_ssh_rule_count(&ts->nm));
+    if (ts->ssh) bt_ssh_describe(ts->ssh, w);
+    else if (ts->prof.has_ssh_host_key) {
+        char hk[128];
+        if (bt_ssh_host_authorized(ts->prof.ssh_host_key.b, hk, sizeof(hk))) bt_put(w, "ssh_host_key", hk);
+    }
 }
 
 int bt_ts_quad100(bt_ts* ts, const uint8_t* pkt, size_t len, uint64_t now)

@@ -36,7 +36,7 @@ enum { PLAN_NONE = 0, PLAN_LISTED, PLAN_DONE, PLAN_UPSERT, PLAN_PATCH, PLAN_SKIP
 
 /* The flags patchifyPeer compares (any difference: the whole node is replaced). */
 #define FLAGS_COMPARED  (TS_NODE_EXPIRED | TS_NODE_AUTHORIZED | TS_NODE_UNSIGNED | TS_NODE_WG_ONLY | \
-                         TS_NODE_DISABLE_RELAY_CLIENT | TS_NODE_DISABLE_RELAY_SERVER)
+                         TS_NODE_DISABLE_RELAY_CLIENT | TS_NODE_DISABLE_RELAY_SERVER | TS_NODE_CAP_SSH)
 
 static int pfx_contains(const wg_prefix* p, int family, const uint8_t* addr);
 static int pfx_same_net(const wg_prefix* a, const wg_prefix* b);
@@ -652,6 +652,7 @@ static int capmap_read(const ts_json* d, int t, ts_node_in* in, ts_netmap_result
             in->n.flags |= TS_NODE_FILE_TARGET;
         else if (ts_json_key_is(d, k, "disable-relay-client")) in->n.flags |= TS_NODE_DISABLE_RELAY_CLIENT;
         else if (ts_json_key_is(d, k, "disable-relay-server")) in->n.flags |= TS_NODE_DISABLE_RELAY_SERVER;
+        else if (ts_json_key_is(d, k, "https://tailscale.com/cap/ssh")) in->n.flags |= TS_NODE_CAP_SSH;
     }
     return 1;
 }
@@ -676,6 +677,7 @@ static int caps_read(const ts_json* d, int t, ts_node_in* in, ts_netmap_result* 
             in->n.flags |= TS_NODE_FILE_TARGET;
         else if (strcmp(cap, "disable-relay-client") == 0) in->n.flags |= TS_NODE_DISABLE_RELAY_CLIENT;
         else if (strcmp(cap, "disable-relay-server") == 0) in->n.flags |= TS_NODE_DISABLE_RELAY_SERVER;
+        else if (strcmp(cap, "https://tailscale.com/cap/ssh") == 0) in->n.flags |= TS_NODE_CAP_SSH;
     }
     return 1;
 }
@@ -700,7 +702,7 @@ static int tags_read(const ts_json* d, int t, ts_node_in* in, ts_netmap_result* 
 
 static int node_storable(const ts_node_in* in)
 {
-    return in->name_ok && in->n_addrs <= TS_NODE_ADDRS_MAX &&
+    return in->name_ok && in->stable_ok && in->n_addrs <= TS_NODE_ADDRS_MAX &&
            ((in->n.flags & TS_NODE_ALLOWED_ADDRS) || in->n_allowed <= TS_NODE_ALLOWED_MAX);
 }
 
@@ -721,6 +723,7 @@ static int node_read(ts_netmap* nm, const ts_json* d, int t, ts_netmap_result* r
     in->name[0] = '\0';
     in->name_len = 0;
     in->name_ok = 1;
+    in->stable_ok = 1;
     in->n_addrs = 0;
     in->n_allowed = 0;
     in->allowed_nil = 1;
@@ -735,6 +738,15 @@ static int node_read(ts_netmap* nm, const ts_json* d, int t, ts_netmap_result* r
         case NF_ID:
             if (!get_i64(d, v, &in->n.id, res)) return 0;
             break;
+        case NF_STABLEID: {
+            char st[TS_NODE_STABLE_MAX + 1];
+            size_t sl = 0;
+            r = get_text(d, v, st, sizeof(st), &sl, res);
+            if (!r) return 0;
+            if (r == 2) in->stable_ok = 0;
+            else memcpy(in->n.stable, st, sl + 1);
+            break;
+        }
         case NF_USER:
             if (!get_i64(d, v, &in->n.user, res)) return 0;
             break;
@@ -2165,17 +2177,369 @@ static int filter_rule_matches(const ts_netmap* nm, const ts_filter_rule* r, int
     return dst;
 }
 
+/* --------------------------------------------------------------------- SSH policy parsing */
+
+static void sshpolicy_clear(ts_sshpolicy* p)
+{
+    memset(p, 0, sizeof(*p));
+    p->str_used = 1;                    /* offset 0 is "" */
+    p->str[0] = '\0';
+}
+
+static const char* sshpc_str(const ts_sshpolicy* p, uint16_t off)
+{
+    if (!p || off >= p->str_used || off >= TS_SSH_STR_MAX) return "";
+    return p->str + off;
+}
+
+/* Adds a string to the policy arena; 0 when it does not fit (or is too long). */
+static int sshpc_add(ts_sshpolicy* p, const char* s, size_t len, uint16_t* off, ts_netmap_result* res)
+{
+    if (!p) {
+        *off = 0;
+        return 1;
+    }
+    if (len > 0xfffeu || p->str_used + len + 1 > TS_SSH_STR_MAX || p->str_used + len + 1 > 0xffffu) {
+        if (res) res->ssh_dropped++;
+        return 0;
+    }
+    *off = (uint16_t)p->str_used;
+    memcpy(p->str + p->str_used, s, len);
+    p->str[p->str_used + len] = '\0';
+    p->str_used += len + 1;
+    return 1;
+}
+
+/* A string field decoded into `buf` (cap bytes). 1 ok (null = ""), 2 too long or has a NUL - valid
+ * to Go, just beyond what we keep -, 0 refused for a wrong JSON type. */
+static int sshpc_text(const ts_json* d, int v, char* buf, size_t cap, size_t* len,
+                      ts_netmap_result* res)
+{
+    buf[0] = '\0';
+    *len = 0;
+    if (ts_json_is_null(d, v)) return 1;
+    if (ts_json_type_of(d, v) != TS_JSON_STRING) return refuse(res, TS_NM_ERR_TYPE, d, v);
+    if (!ts_json_str(d, v, buf, cap, len)) return 2;
+    return memchr(buf, '\0', *len) ? 2 : 1;
+}
+
+/* One SSHPrincipal (tailcfg.SSHPrincipal). Null entries are skipped (Go allows nil pointers). */
+static int ssh_principal_read(const ts_json* d, int t, ts_sshpolicy* pol, ts_ssh_principal* out,
+                              ts_netmap_result* res)
+{
+    static const char* const pf[4] = { "Node", "NodeIP", "UserLogin", "Any" };
+    uint32_t seen = 0;
+    char buf[256];
+    size_t len;
+    int k, r, set, val;
+
+    memset(out, 0, sizeof(*out));
+    if (ts_json_is_null(d, t)) return 1;
+    if (ts_json_type_of(d, t) != TS_JSON_OBJECT) return refuse(res, TS_NM_ERR_TYPE, d, t);
+    for (k = ts_json_first(d, t); k >= 0; k = ts_json_next(d, k)) {
+        int f = field_of(d, k, pf, 4), v = k + 1;
+        if (f < 0) continue;
+        if (seen & (1u << f)) return refuse(res, TS_NM_ERR_DUPLICATE, d, k);
+        seen |= 1u << f;
+        switch (f) {
+        case 0:                         /* Node (StableID) */
+            r = sshpc_text(d, v, buf, sizeof(buf), &len, res);
+            if (!r) return 0;
+            if (r == 1 && len) sshpc_add(pol, buf, len, &out->node, res);
+            else if (r == 2 && pol) res->ssh_dropped++;
+            break;
+        case 1:                         /* NodeIP (an invalid address never matches) */
+            r = sshpc_text(d, v, buf, sizeof(buf), &len, res);
+            if (!r) return 0;
+            if (r == 1 && len) {
+                int fam = 0;
+                uint8_t a[16];
+                if (ts_addr_parse(buf, len, &fam, a) && (fam == 4 || fam == 6)) {
+                    out->ip_family = (uint8_t)fam;
+                    memcpy(out->ip, a, fam == 4 ? 4 : 16);
+                }
+            }
+            break;
+        case 2:                         /* UserLogin */
+            r = sshpc_text(d, v, buf, sizeof(buf), &len, res);
+            if (!r) return 0;
+            if (r == 1 && len) sshpc_add(pol, buf, len, &out->login, res);
+            else if (r == 2 && pol) res->ssh_dropped++;
+            break;
+        case 3:                         /* Any */
+            if (!get_bool(d, v, &set, &val, res)) return 0;
+            if (set && val) out->any = 1;
+            break;
+        }
+    }
+    return 1;
+}
+
+/* One SSHAction. `out` starts zeroed; `has_action` is set by the caller when the JSON object is
+ * there (Go's *SSHAction nil means the rule has no action and never matches). */
+static int ssh_action_read(const ts_json* d, int t, ts_sshpolicy* pol, ts_ssh_action* out,
+                           ts_netmap_result* res)
+{
+    static const char* const af[8] = { "Message", "Reject", "Accept", "SessionDuration",
+                                       "AllowAgentForwarding", "HoldAndDelegate",
+                                       "AllowLocalPortForwarding", "AllowRemotePortForwarding" };
+    uint32_t seen = 0;
+    char buf[512];
+    size_t len;
+    int k, r, set, val;
+    int64_t dur;
+
+    if (ts_json_is_null(d, t)) return 1;
+    if (ts_json_type_of(d, t) != TS_JSON_OBJECT) return refuse(res, TS_NM_ERR_TYPE, d, t);
+    out->has_action = 1;
+    for (k = ts_json_first(d, t); k >= 0; k = ts_json_next(d, k)) {
+        int f = field_of(d, k, af, 8), v = k + 1;
+        if (f < 0) continue;
+        if (seen & (1u << f)) return refuse(res, TS_NM_ERR_DUPLICATE, d, k);
+        seen |= 1u << f;
+        switch (f) {
+        case 0:                         /* Message */
+            r = sshpc_text(d, v, buf, sizeof(buf) - 1, &len, res);
+            if (!r) return 0;
+            if (r == 1 && len) sshpc_add(pol, buf, len, &out->message, res);
+            break;
+        case 1:                         /* Reject */
+            if (!get_bool(d, v, &set, &val, res)) return 0;
+            if (set && val) out->reject = 1;
+            break;
+        case 2:                         /* Accept */
+            if (!get_bool(d, v, &set, &val, res)) return 0;
+            if (set && val) out->accept = 1;
+            break;
+        case 3:                         /* SessionDuration (Go time.Duration: ns) */
+            if (ts_json_is_null(d, v)) break;
+            if (!get_i64(d, v, &dur, res)) return 0;
+            out->session_duration_ns = dur;
+            break;
+        case 4:                         /* AllowAgentForwarding */
+            if (!get_bool(d, v, &set, &val, res)) return 0;
+            if (set && val) out->allow_agent = 1;
+            break;
+        case 5:                         /* HoldAndDelegate URL */
+            r = sshpc_text(d, v, buf, sizeof(buf) - 1, &len, res);
+            if (!r) return 0;
+            if (r == 1 && len) sshpc_add(pol, buf, len, &out->hold, res);
+            else if (r == 2 && pol) res->ssh_dropped++;
+            break;
+        case 6:                         /* AllowLocalPortForwarding */
+            if (!get_bool(d, v, &set, &val, res)) return 0;
+            if (set && val) out->allow_local_fwd = 1;
+            break;
+        case 7:                         /* AllowRemotePortForwarding */
+            if (!get_bool(d, v, &set, &val, res)) return 0;
+            if (set && val) out->allow_remote_fwd = 1;
+            break;
+        }
+    }
+    return 1;
+}
+
+/* One SSHRule. The rule is stored in `out`; `pol` NULL is the validation-only pass. */
+static int ssh_rule_read(const ts_json* d, int t, ts_sshpolicy* pol, ts_ssh_rule* out,
+                         ts_netmap_result* res)
+{
+    static const char* const rf[5] = { "RuleExpires", "Principals", "SSHUsers", "Action", "AcceptEnv" };
+    uint32_t seen = 0;
+    char buf[TS_SSH_ENV_MAX + 1];
+    size_t len;
+    int k, e, r, set, val;
+
+    memset(out, 0, sizeof(*out));
+    if (ts_json_type_of(d, t) != TS_JSON_OBJECT) return refuse(res, TS_NM_ERR_TYPE, d, t);
+    for (k = ts_json_first(d, t); k >= 0; k = ts_json_next(d, k)) {
+        int f = field_of(d, k, rf, 5), v = k + 1;
+        if (f < 0) continue;
+        if (seen & (1u << f)) return refuse(res, TS_NM_ERR_DUPLICATE, d, k);
+        seen |= 1u << f;
+        switch (f) {
+        case 0:                         /* RuleExpires */
+            if (!get_time(d, v, &out->expires, &set, res)) return 0;
+            if (set) out->has_expires = 1;
+            break;
+        case 1:                         /* Principals */
+            if (ts_json_is_null(d, v)) break;
+            if (ts_json_type_of(d, v) != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, v);
+            for (e = ts_json_first(d, v); e >= 0; e = ts_json_next(d, e)) {
+                ts_ssh_principal tmp;
+                if (ts_json_is_null(d, e)) {
+                    if (!ssh_principal_read(d, e, NULL, &tmp, res)) return 0;
+                    continue;
+                }
+                if (out->n_principals < TS_SSH_PRINCIPALS_MAX) {
+                    if (!ssh_principal_read(d, e, pol, &out->principals[out->n_principals], res)) return 0;
+                    out->n_principals++;
+                } else {
+                    if (!ssh_principal_read(d, e, NULL, &tmp, res)) return 0;
+                    if (pol) res->ssh_dropped++;
+                }
+            }
+            break;
+        case 2:                         /* SSHUsers: map ssh-user -> local-user */
+            if (ts_json_is_null(d, v)) break;
+            if (ts_json_type_of(d, v) != TS_JSON_OBJECT) return refuse(res, TS_NM_ERR_TYPE, d, v);
+            for (e = ts_json_first(d, v); e >= 0; e = ts_json_next(d, e)) {
+                char key[TS_SSH_USER_MAX + 1], valb[TS_SSH_USER_MAX + 1];
+                size_t klen = 0, vlen = 0;
+                int kr, vr;
+                ts_ssh_user_map um;
+                kr = sshpc_text(d, e, key, sizeof(key), &klen, res);
+                if (!kr) return 0;
+                vr = sshpc_text(d, e + 1, valb, sizeof(valb), &vlen, res);
+                if (!vr) return 0;
+                if (!pol) continue;
+                if (kr != 1) { res->ssh_dropped++; continue; }
+                if (vr != 1) { res->ssh_dropped++; continue; }
+                if (!sshpc_add(pol, key, klen, &um.key, res)) continue;
+                if (!sshpc_add(pol, valb, vlen, &um.value, res)) continue;
+                {
+                    size_t u, found = (size_t)-1;
+                    for (u = 0; u < out->n_users; u++)
+                        if (strcmp(sshpc_str(pol, out->users[u].key), key) == 0) { found = u; break; }
+                    if (found != (size_t)-1) {
+                        out->users[found].value = um.value;
+                    } else if (out->n_users < TS_SSH_USERS_MAX) {
+                        out->users[out->n_users++] = um;
+                    } else {
+                        res->ssh_dropped++;
+                    }
+                }
+            }
+            break;
+        case 3:                         /* Action */
+            if (ts_json_is_null(d, v)) {
+                out->action.has_action = 0;
+                break;
+            }
+            if (!ssh_action_read(d, v, pol, &out->action, res)) return 0;
+            break;
+        case 4:                         /* AcceptEnv */
+            if (ts_json_is_null(d, v)) break;
+            if (ts_json_type_of(d, v) != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, v);
+            for (e = ts_json_first(d, v); e >= 0; e = ts_json_next(d, e)) {
+                r = sshpc_text(d, e, buf, sizeof(buf), &len, res);
+                if (!r) return 0;
+                if (!pol) continue;
+                if (r != 1) { res->ssh_dropped++; continue; }
+                if (out->n_accept_env < TS_SSH_ACCEPT_ENV_MAX) {
+                    uint16_t off = 0;
+                    if (out->n_accept_env == 0) out->accept_env = (uint16_t)pol->str_used;
+                    if (!sshpc_add(pol, buf, len, &off, res)) continue;
+                    if (out->n_accept_env == 0) out->accept_env = off;
+                    else if (off != (uint16_t)(out->accept_env + out->n_accept_env - 1)) { /* not contiguous only if gap; fine */ }
+                    out->n_accept_env++;
+                } else {
+                    res->ssh_dropped++;
+                }
+            }
+            break;
+        }
+    }
+    (void)val;
+    return 1;
+}
+
+static int sshpolicy_read(const ts_json* d, int t, ts_sshpolicy* out, ts_netmap_result* res)
+{
+    int k, e, seen_rules = 0;
+
+    if (out) {
+        sshpolicy_clear(out);
+        out->present = 1;
+    }
+    if (ts_json_is_null(d, t)) return 1;    /* Go: SSHPolicy nil, keep what we had */
+    if (ts_json_type_of(d, t) != TS_JSON_OBJECT) return refuse(res, TS_NM_ERR_TYPE, d, t);
+    for (k = ts_json_first(d, t); k >= 0; k = ts_json_next(d, k)) {
+        int v = k + 1;
+        if (!ts_json_key_is(d, k, "Rules")) continue;
+        if (seen_rules) return refuse(res, TS_NM_ERR_DUPLICATE, d, k);
+        seen_rules = 1;
+        if (ts_json_is_null(d, v)) continue;
+        if (ts_json_type_of(d, v) != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, v);
+        for (e = ts_json_first(d, v); e >= 0; e = ts_json_next(d, e)) {
+            ts_ssh_rule dummy;
+            ts_ssh_rule* target;
+            if (ts_json_is_null(d, e)) continue;
+            if (ts_json_type_of(d, e) != TS_JSON_OBJECT) return refuse(res, TS_NM_ERR_TYPE, d, e);
+            if (out && out->n_rules < TS_SSH_RULES_MAX) target = &out->rules[out->n_rules];
+            else target = &dummy;
+            if (!ssh_rule_read(d, e, (target == &dummy) ? NULL : out, target, res)) return 0;
+            if (target != &dummy) out->n_rules++;
+            else if (out) {
+                out->truncated = 1;
+                if (res) res->ssh_dropped++;
+            }
+        }
+    }
+    return 1;
+}
+
+/* MapResponse.UserProfiles: applied by ID (mapSession.lastUserProfile). NULL nm = validate only. */
+static int userprofiles_apply(const ts_json* d, int t, ts_netmap* nm, ts_netmap_result* res)
+{
+    static const char* const uf[2] = { "ID", "LoginName" };
+    int e;
+
+    if (ts_json_is_null(d, t)) return 1;
+    if (ts_json_type_of(d, t) != TS_JSON_ARRAY) return refuse(res, TS_NM_ERR_TYPE, d, t);
+    for (e = ts_json_first(d, t); e >= 0; e = ts_json_next(d, e)) {
+        uint32_t seen = 0;
+        int64_t id = 0;
+        char login[TS_NM_LOGIN_MAX + 1] = "";
+        size_t llen = 0;
+        int ok_login = 1, k;
+        if (ts_json_is_null(d, e)) continue;
+        if (ts_json_type_of(d, e) != TS_JSON_OBJECT) return refuse(res, TS_NM_ERR_TYPE, d, e);
+        for (k = ts_json_first(d, e); k >= 0; k = ts_json_next(d, k)) {
+            int f = field_of(d, k, uf, 2), v = k + 1;
+            if (f < 0) continue;
+            if (seen & (1u << f)) return refuse(res, TS_NM_ERR_DUPLICATE, d, k);
+            seen |= 1u << f;
+            if (f == 0) {
+                if (!get_i64(d, v, &id, res)) return 0;
+            } else {
+                int r = sshpc_text(d, v, login, sizeof(login), &llen, res);
+                if (!r) return 0;
+                if (r != 1) ok_login = 0;
+            }
+        }
+        if (!nm) continue;
+        if (!ok_login) { res->ssh_dropped++; continue; }
+        if (id == 0) continue;
+        {
+            size_t i;
+            for (i = 0; i < nm->n_users; i++)
+                if (nm->users[i].id == id) break;
+            if (i < nm->n_users) {
+                snprintf(nm->users[i].login, sizeof(nm->users[i].login), "%s", login);
+            } else if (nm->n_users < TS_NM_USERS_MAX) {
+                nm->users[nm->n_users].id = id;
+                snprintf(nm->users[nm->n_users].login, sizeof(nm->users[nm->n_users].login), "%s", login);
+                nm->n_users++;
+            } else {
+                res->ssh_dropped++;
+            }
+        }
+    }
+    return 1;
+}
+
 /* --------------------------------------------------------------------- a message */
 
 enum {
     MF_KEEPALIVE, MF_CONTROLTIME, MF_NODE, MF_DERPMAP, MF_PEERS, MF_CHANGED, MF_REMOVED, MF_PATCH,
-    MF_SEEN, MF_ONLINE, MF_DOMAIN, MF_DNS, MF_PACKETFILTER, MF_PACKETFILTERS, MF_COUNT
+    MF_SEEN, MF_ONLINE, MF_DOMAIN, MF_DNS, MF_SSH, MF_USERPROFILES, MF_PACKETFILTER, MF_PACKETFILTERS,
+    MF_COUNT
 };
 
 static const char* const msg_fields[MF_COUNT] = {
     "KeepAlive", "ControlTime", "Node", "DERPMap", "Peers", "PeersChanged", "PeersRemoved",
-    "PeersChangedPatch", "PeerSeenChange", "OnlineChange", "Domain", "DNSConfig", "PacketFilter",
-    "PacketFilters"
+    "PeersChangedPatch", "PeerSeenChange", "OnlineChange", "Domain", "DNSConfig", "SSHPolicy",
+    "UserProfiles", "PacketFilter", "PacketFilters"
 };
 
 typedef struct {
@@ -2210,7 +2574,8 @@ static int msg_scan(const ts_json* d, msg_in* m, ts_netmap_result* res)
         }
         if (ty == TS_JSON_NULL) continue;
         switch (f) {
-        case MF_NODE: case MF_DERPMAP: case MF_SEEN: case MF_ONLINE: case MF_DNS: case MF_PACKETFILTERS:
+        case MF_NODE: case MF_DERPMAP: case MF_SEEN: case MF_ONLINE: case MF_DNS: case MF_SSH:
+        case MF_PACKETFILTERS:
             want = TS_JSON_OBJECT;
             break;
         case MF_DOMAIN:
@@ -2277,6 +2642,9 @@ static int msg_check(ts_netmap* nm, const ts_json* d, msg_in* m, ts_netmap_resul
     if (m->tok[MF_ONLINE] >= 0 && !idmap_check(d, m->tok[MF_ONLINE], res)) return 0;
     if (m->tok[MF_DERPMAP] >= 0 && !derp_check(d, m->tok[MF_DERPMAP], res)) return 0;
     if (m->tok[MF_DNS] >= 0 && !dns_read(d, m->tok[MF_DNS], NULL, res)) return 0;
+    if (m->tok[MF_SSH] >= 0 && !sshpolicy_read(d, m->tok[MF_SSH], NULL, res)) return 0;
+    if (m->tok[MF_USERPROFILES] >= 0 &&
+        !userprofiles_apply(d, m->tok[MF_USERPROFILES], NULL, res)) return 0;
     if (m->tok[MF_PACKETFILTER] >= 0) {
         size_t dummy = 0;
         if (!filter_rules_read(d, m->tok[MF_PACKETFILTER], NULL, 0, &dummy, res)) return 0;
@@ -2395,6 +2763,9 @@ static void reset_all(ts_netmap* nm)
     memset(&nm->derp, 0, sizeof(nm->derp));
     nm->derp.str_used = 1;
     memset(&nm->dns, 0, sizeof(nm->dns));
+    sshpolicy_clear(&nm->ssh);
+    memset(nm->users, 0, sizeof(nm->users));
+    nm->n_users = 0;
     filters_clear(nm);
     nm->incomplete = 0;
 }
@@ -2593,7 +2964,7 @@ static void msg_commit(ts_netmap* nm, const ts_json* d, const msg_in* m, ts_time
         reset_all(nm);
         nm->fresh = 0;
         res->changed |= TS_NM_CHANGED_RESET | TS_NM_CHANGED_PEERS | TS_NM_CHANGED_DERP | TS_NM_CHANGED_DOMAIN |
-                        TS_NM_CHANGED_DNS | TS_NM_CHANGED_FILTER;
+                        TS_NM_CHANGED_DNS | TS_NM_CHANGED_FILTER | TS_NM_CHANGED_SSH;
     }
     if (m->tok[MF_NODE] >= 0) {
         node_read(nm, d, m->tok[MF_NODE], NULL);
@@ -2625,6 +2996,14 @@ static void msg_commit(ts_netmap* nm, const ts_json* d, const msg_in* m, ts_time
         dns_read(d, m->tok[MF_DNS], &nm->dns, NULL);
         res->changed |= TS_NM_CHANGED_DNS;
     }
+    if (m->tok[MF_SSH] >= 0) {
+        sshpolicy_read(d, m->tok[MF_SSH], &nm->ssh, res);
+        res->changed |= TS_NM_CHANGED_SSH;
+    }
+    if (m->tok[MF_USERPROFILES] >= 0) {
+        userprofiles_apply(d, m->tok[MF_USERPROFILES], nm, res);
+        res->changed |= TS_NM_CHANGED_SSH;
+    }
     if (m->tok[MF_PACKETFILTER] >= 0 || m->tok[MF_PACKETFILTERS] >= 0) {
         filters_apply(nm, d, m->tok[MF_PACKETFILTER], m->tok[MF_PACKETFILTERS], res);
         res->changed |= TS_NM_CHANGED_FILTER;
@@ -2646,6 +3025,8 @@ void ts_netmap_init(ts_netmap* nm, ts_node* nodes, uint16_t* index, size_t cap, 
     nm->arena_size = arena_size;
     if (nodes) memset(nodes, 0, cap * sizeof(ts_node));
     nm->derp.str_used = 1;
+    nm->ssh.str_used = 1;
+    nm->ssh.str[0] = '\0';
     nm->fresh = 1;
 }
 
@@ -3086,6 +3467,148 @@ int ts_netmap_can_send_file_to(const ts_netmap* nm, const ts_node* n)
     for (j = 0; j < n->n_addrs; j++)
         if (a[j].family && ts_netmap_peer_has_file_target(nm, a[j].family, a[j].addr)) return 1;
     return 0;
+}
+
+/* --------------------------------------------------------------------- SSH policy queries */
+
+const char* ts_node_stable(const ts_node* n)
+{
+    return n ? n->stable : "";
+}
+
+int ts_netmap_self_ssh_cap(const ts_netmap* nm)
+{
+    return nm && nm->has_self && (nm->self.flags & TS_NODE_CAP_SSH);
+}
+
+size_t ts_netmap_ssh_rule_count(const ts_netmap* nm)
+{
+    return nm ? nm->ssh.n_rules : 0;
+}
+
+static const char* user_login_of(const ts_netmap* nm, int64_t user)
+{
+    size_t i;
+
+    for (i = 0; i < nm->n_users; i++)
+        if (nm->users[i].id == user) return nm->users[i].login;
+    return "";
+}
+
+static int ssh_principal_matches(const ts_sshpolicy* p, const ts_ssh_principal* sp,
+                                 const ts_node* n, const char* login, int family,
+                                 const uint8_t* addr)
+{
+    if (sp->any) return 1;
+    if (sp->node && n->stable[0] && strcmp(sshpc_str(p, sp->node), n->stable) == 0) return 1;
+    if (sp->ip_family && sp->ip_family == family &&
+        memcmp(sp->ip, addr, family == 4 ? 4 : 16) == 0) return 1;
+    if (sp->login && login[0] && strcmp(sshpc_str(p, sp->login), login) == 0) return 1;
+    return 0;
+}
+
+ts_ssh_verdict ts_netmap_ssh_eval(const ts_netmap* nm, int family, const uint8_t* addr,
+                                  const char* ssh_user, ts_time now, ts_ssh_eval* out)
+{
+    const ts_sshpolicy* p = &nm->ssh;
+    const ts_node* n;
+    const char* login;
+    size_t ri, i;
+    int failed_user = 0;
+
+    memset(out, 0, sizeof(*out));
+    out->verdict = TS_SSH_NONE;
+    if (!nm || !nm->has_self) return TS_SSH_NONE;
+    n = ts_netmap_find_addr(nm, family, addr, now);
+    if (!n || n->id == nm->self.id || ts_node_expired(n, now)) return TS_SSH_NONE;
+    out->peer_id = n->id;
+    login = user_login_of(nm, n->user);
+    if (!p->present) return TS_SSH_NONE;
+    for (ri = 0; ri < p->n_rules; ri++) {
+        const ts_ssh_rule* r = &p->rules[ri];
+        const char* local;
+        size_t k;
+        int matched = 0;
+
+        if (r->has_expires && ts_time_cmp(now, r->expires) > 0) continue;
+        for (k = 0; k < r->n_principals; k++)
+            if (ssh_principal_matches(p, &r->principals[k], n, login, family, addr)) {
+                matched = 1;
+                break;
+            }
+        if (!matched) continue;
+        if (!r->action.has_action) continue;
+        if (r->action.accept) {
+            /* fall through to mapping below */
+        } else if (r->action.reject) {
+            out->verdict = TS_SSH_REJECT;
+            snprintf(out->message, sizeof(out->message), "%s", sshpc_str(p, r->action.message));
+            return out->verdict;
+        } else if (sshpc_str(p, r->action.hold)[0]) {
+            /* mapping still required for a hold action (Go's matchRule maps it) */
+        } else {
+            out->verdict = TS_SSH_REJECT;
+            snprintf(out->message, sizeof(out->message), "%s", sshpc_str(p, r->action.message));
+            return out->verdict;
+        }
+        /* SSHUsers: exact ssh user, then "*"; "=" means the ssh user itself (not root) */
+        local = NULL;
+        for (k = 0; k < r->n_users; k++) {
+            if (strcmp(sshpc_str(p, r->users[k].key), ssh_user) == 0) {
+                local = sshpc_str(p, r->users[k].value);
+                break;
+            }
+        }
+        if (!local) {
+            for (k = 0; k < r->n_users; k++)
+                if (strcmp(sshpc_str(p, r->users[k].key), "*") == 0) {
+                    local = sshpc_str(p, r->users[k].value);
+                    break;
+                }
+        }
+        if (!local || !local[0]) {
+            failed_user = 1;
+            continue;
+        }
+        if (strcmp(local, "=") == 0) {
+            if (!ssh_user[0] || strcmp(ssh_user, "root") == 0) {
+                failed_user = 1;
+                continue;
+            }
+            out->equal_map = 1;
+            snprintf(out->local_user, sizeof(out->local_user), "%s", ssh_user);
+        } else {
+            if (strlen(local) > TS_SSH_USER_MAX) {
+                failed_user = 1;
+                continue;
+            }
+            snprintf(out->local_user, sizeof(out->local_user), "%s", local);
+        }
+        snprintf(out->message, sizeof(out->message), "%s", sshpc_str(p, r->action.message));
+        out->session_duration_ns = r->action.session_duration_ns > 0 ? (uint64_t)r->action.session_duration_ns : 0;
+        out->allow_agent = r->action.allow_agent;
+        out->allow_local_fwd = r->action.allow_local_fwd;
+        out->allow_remote_fwd = r->action.allow_remote_fwd;
+        if (sshpc_str(p, r->action.hold)[0]) {
+            snprintf(out->hold_url, sizeof(out->hold_url), "%s", sshpc_str(p, r->action.hold));
+            out->verdict = TS_SSH_HOLD;
+        } else {
+            out->verdict = TS_SSH_ACCEPT;
+        }
+        /* acceptEnv: names are NUL-terminated back to back in the arena */
+        {
+            uint16_t off = r->accept_env;
+            for (i = 0; i < r->n_accept_env && off < p->str_used && out->n_accept_env < TS_SSH_ACCEPT_ENV_MAX; i++) {
+                const char* name = sshpc_str(p, off);
+                snprintf(out->accept_env[out->n_accept_env], TS_SSH_ENV_MAX + 1, "%s", name);
+                out->n_accept_env++;
+                off = (uint16_t)(off + strlen(name) + 1);
+            }
+        }
+        return out->verdict;
+    }
+    out->verdict = failed_user ? TS_SSH_REJECT_USER : TS_SSH_NONE;
+    return out->verdict;
 }
 
 /* --------------------------------------------------------------------- routing */

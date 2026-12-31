@@ -756,8 +756,8 @@ const char* bt_tsc_error(const bt_tsc* c)
     return c->error;
 }
 
-int bt_tsc_post(bt_tsc* c, const char* path, const char* json, size_t len, const char* lb_key,
-                bt_tsc_mode mode, uint64_t now)
+static int tsc_request(bt_tsc* c, const char* method, const char* path, const char* json, size_t len,
+                       const char* lb_key, bt_tsc_mode mode, uint64_t now)
 {
     ts_h2_pair fields[1];
     ts_h2_req req;
@@ -768,7 +768,7 @@ int bt_tsc_post(bt_tsc* c, const char* path, const char* json, size_t len, const
     for (i = 0; i < TS_H2_MAX_STREAMS && c->reqs[i].id; i++) {}
     if (i == TS_H2_MAX_STREAMS) return 0;
     memset(&req, 0, sizeof(req));
-    req.method = "POST";
+    req.method = method;
     req.scheme = "https";               /* tailscaled's URL is https:// even inside Noise */
     req.authority = c->url.host;
     req.path = path;
@@ -790,6 +790,17 @@ int bt_tsc_post(bt_tsc* c, const char* path, const char* json, size_t len, const
     c->reqs[i].last = now;
     flush_out(c, now);
     return c->reqs[i].id ? c->reqs[i].id : 0;
+}
+
+int bt_tsc_post(bt_tsc* c, const char* path, const char* json, size_t len, const char* lb_key,
+                bt_tsc_mode mode, uint64_t now)
+{
+    return tsc_request(c, "POST", path, json, len, lb_key, mode, now);
+}
+
+int bt_tsc_get(bt_tsc* c, const char* path, bt_tsc_mode mode, uint64_t now)
+{
+    return tsc_request(c, "GET", path, NULL, 0, NULL, mode, now);
 }
 
 int bt_tsc_pollfds(bt_tsc* c, struct pollfd* out, int cap)

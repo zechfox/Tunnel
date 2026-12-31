@@ -235,6 +235,11 @@ Sheet {
                         multiline: true
                         text: qsTr("The traffic goes directly when it can - in the same network (a NAS at home over Wi-Fi) and through the internet when the routers on both sides let it - otherwise through Tailscale's relays (DERP): slower, but they get through any network. Devices by name (MagicDNS) or by address; a tap on a device copies its address. From Russia, Tailscale's servers do not answer.") + Retranslate.onLocaleOrLanguageChanged
                     }
+
+                    Label {
+                        multiline: true
+                        text: qsTr("Tailscale SSH, turned on in the profile, lets devices of the tailnet allowed by its SSH policy log in on port 22 of this phone's tailnet address without SSH keys. The phone's own sshd keeps answering on port 22.") + Retranslate.onLocaleOrLanguageChanged
+                    }
                 }
 
                 Container {

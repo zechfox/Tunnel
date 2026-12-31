@@ -365,6 +365,10 @@
         <source>Your tailnet&apos;s devices - a NAS behind any router, a computer - by their 100.x addresses, from anywhere. Add a profile, choose Tailscale, and log in one of two ways. By a link: the phone shows a login link and its QR code - open it on a computer or another phone and log in with your Tailscale account; the login expires in 180 days unless the expiry is turned off for the device in the admin console. With an auth key: in the Tailscale admin console on a computer, Settings, Keys, Generate auth key; not ephemeral, pre-approved and with a tag (tag:phone, say) - the device then stays in the tailnet and its login never expires; paste the key or scan its QR code.</source>
         <translation type="unfinished"></translation>
     </message>
+    <message>
+        <source>Tailscale SSH, turned on in the profile, lets devices of the tailnet allowed by its SSH policy log in on port 22 of this phone's tailnet address without SSH keys. The phone's own sshd keeps answering on port 22.</source>
+        <translation type="unfinished"></translation>
+    </message>
 </context>
 <context>
     <name>ImportSheet</name>
@@ -1327,6 +1331,22 @@
     </message>
     <message>
         <source>The login link and its QR code are on the profile&apos;s page in Tunnel.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Tailscale SSH</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>SSH to this phone</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>On: tailnet devices allowed by the SSH policy reach this phone on port 22 without SSH keys.</source>
+        <translation type="unfinished"></translation>
+    </message>
+    <message>
+        <source>Off: the phone's own sshd still answers on port 22.</source>
         <translation type="unfinished"></translation>
     </message>
     <message>

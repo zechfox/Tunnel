@@ -16,6 +16,8 @@
  *   control_addr=<ip>                              where control's name led last (a cache)
  *   hostname=<label>                               the name the node asks for in the tailnet
  *   relay_port=<1..65535>                          act as a peer relay server on this UDP port
+ *   ssh=0|1                                        run the Tailscale SSH server (TAILSCALE.md 11e)
+ *   ssh_host_key=<64 hex>                          its Ed25519 host key (seed), kept across restarts
  *   tailnet=, node_name=, address=                 the last netmap's, for the screens (a cache)
  *
  * The caches may go stale or be dropped at any time: nothing breaks without them.
@@ -74,6 +76,9 @@ typedef struct {
     char    hostname[TS_HOSTNAME_MAX + 1];     /* "" = TS_HOSTNAME_DEFAULT */
     char    control_addr[TS_ADDR_TEXT_MAX];
     uint16_t relay_port;                       /* 0: peer relay server off */
+    int     ssh;                               /* run the Tailscale SSH server */
+    wg_key  ssh_host_key;                      /* Ed25519 seed of its host key */
+    int     has_ssh_host_key;
     char    tailnet[TS_TEXT_MAX + 1];
     char    node_name[TS_TEXT_MAX + 1];
     char    address[TS_PROFILE_ADDRS][TS_ADDR_TEXT_MAX];
@@ -84,6 +89,11 @@ typedef struct {
  * register with - NULL or "": none, the login is by a link (TAILSCALE.md section 11b) - and
  * `control` (NULL or "" = the official server). 1 on success. */
 int ts_profile_new(ts_profile* p, const char* control, const char* auth_key, const wg_rng* rng);
+
+/* Turns the Tailscale SSH server on, making its Ed25519 host key from `rng` (NULL: the CSPRNG)
+ * when there is none yet. The key stays when SSH is turned off, so clients that know it keep
+ * trusting the node. 1 on success. */
+int ts_profile_ssh_enable(ts_profile* p, const wg_rng* rng);
 
 /*
  * Logging in again (after the old node key expired or was refused): a new node key, the current one

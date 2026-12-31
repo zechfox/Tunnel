@@ -2,7 +2,7 @@
 
 A VPN client for BlackBerry 10: WireGuard, AmneziaWG and Tailscale, with its own engine written for the
 phone. Profiles come from a `.conf` file, a QR code, pasted text, an AmneziaVPN key (`vpn://`), or a
-Tailscale login (by a link with its QR code, or with an auth key). Tailscale profiles also have Taildrive: share folders from the phone with the tailnet over WebDAV (`drive:share`), and open other devices' shares at `http://100.100.100.100:8080/` (`drive:access`). Taildrop sends files to and from the tailnet (`shared/downloads/Taildrop`, Share -> Tunnel).
+Tailscale login (by a link with its QR code, or with an auth key). Tailscale profiles also have Taildrive: share folders from the phone with the tailnet over WebDAV (`drive:share`), and open other devices' shares at `http://100.100.100.100:8080/` (`drive:access`). Taildrop sends files to and from the tailnet (`shared/downloads/Taildrop`, Share -> Tunnel). Tailscale SSH runs an SSH server for tailnet peers on port 22 of the phone's tailnet address, with the tailnet's SSH policy instead of SSH keys (off by default; the phone's own sshd keeps answering on port 22).
 
 The tunnels are run by a service, `bbtunneld`, that works as **root** and starts when the phone boots;
 the app and its background service only talk to it. **A phone with root v4 is required**: without root the

@@ -507,6 +507,27 @@ Page {
                 }
             }
 
+            // ---- Tailscale SSH: this phone as an SSH server for the tailnet (TAILSCALE.md 11e) --------
+            Header {
+                visible: page.profile !== null && page.profile.tailscale && page.profile.detailsLoaded
+                title: qsTr("Tailscale SSH") + Retranslate.onLocaleOrLanguageChanged
+            }
+
+            ToggleableListItem {
+                id: sshToggle
+                visible: page.profile !== null && page.profile.tailscale && page.profile.detailsLoaded
+                title: qsTr("SSH to this phone") + Retranslate.onLocaleOrLanguageChanged
+                subtitle: (page.profile !== null && page.profile.sshEnabled
+                        ? qsTr("On: tailnet devices allowed by the SSH policy reach this phone on port 22 without SSH keys.")
+                        : qsTr("Off: the phone's own sshd still answers on port 22.")) + Retranslate.onLocaleOrLanguageChanged
+                checked: page.profile !== null && page.profile.sshEnabled
+                onToggled: {
+                    if (! profiles.setSsh(page.profileId, checked)) {
+                        sshToggle.reset();
+                    }
+                }
+            }
+
             // ---- The tailnet's devices, while the tunnel is up --------------------------------------------
             Header {
                 visible: page.profile !== null && page.profile.tailscale && page.profile.active

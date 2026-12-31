@@ -93,6 +93,10 @@ const char* bt_tsc_error(const bt_tsc* c);
 int bt_tsc_post(bt_tsc* c, const char* path, const char* json, size_t len, const char* lb_key,
                 bt_tsc_mode mode, uint64_t now_ns);
 
+/* GET `path` over the same connection (Tailscale SSH check mode's HoldAndDelegate URL, section
+ * 11e): the body comes to the response upcall as for a POST. 0 when it cannot go now. */
+int bt_tsc_get(bt_tsc* c, const char* path, bt_tsc_mode mode, uint64_t now_ns);
+
 int      bt_tsc_pollfds(bt_tsc* c, struct pollfd* out, int cap);
 int      bt_tsc_owns(const bt_tsc* c, int fd);
 void     bt_tsc_io(bt_tsc* c, const struct pollfd* pfd, uint64_t now_ns);

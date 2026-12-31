@@ -226,6 +226,8 @@ void Profile::setDetails(const QVariantMap& reply)
     d.insert(QString::fromLatin1("node_key"), str(reply, "node_key"));
     d.insert(QString::fromLatin1("tailnet"), str(reply, "tailnet"));
     d.insert(QString::fromLatin1("node_name"), str(reply, "node_name"));
+    d.insert(QString::fromLatin1("ssh"), str(reply, "ssh"));
+    d.insert(QString::fromLatin1("ssh_host_key"), str(reply, "ssh_host_key"));
     m_details = d;
     m_detailsLoaded = true;
     emit detailsChanged();
@@ -817,6 +819,14 @@ void ProfileList::loadNodes(const QString& id)
     if (request > 0) {
         m_nodeRequests.insert(request, id);
     }
+}
+
+bool ProfileList::setSsh(const QString& id, bool on)
+{
+    QVariantMap args;
+    args.insert(QString::fromLatin1("profile"), id);
+    args.insert(QString::fromLatin1("ssh"), on ? QString::fromLatin1("1") : QString::fromLatin1("0"));
+    return m_client->send(QString::fromLatin1("profile.update"), args) > 0;
 }
 
 void ProfileList::loadDrive(const QString& id)

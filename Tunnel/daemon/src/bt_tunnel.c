@@ -272,6 +272,8 @@ static void up_deliver(void* ctx, wg_peer* from, uint8_t* p, size_t len)
 {
     bt_tunnel* t = (bt_tunnel*)ctx;
     (void)from;
+    /* Tailscale SSH takes port 22 on our tailnet addresses before the kernel sees it. */
+    if (t->ts && bt_ts_ssh_pkt(t->ts, p, len, bt_now_ns())) return;
     if (t->tun_fd >= 0) bt_tun_write(t->tun_fd, p, len);
 }
 

@@ -7,6 +7,7 @@
 #include "bt_ctl.h"
 #include "bt_log.h"
 #include "bt_tailscale.h"
+#include "bt_ssh.h"
 #include "ts_profile.h"
 #include "bt_taildrive.h"
 #include "wg_conf.h"
@@ -362,9 +363,14 @@ static void import_tailscale(client* c, const char* cmd, const char* name, size_
     bt_writer w;
     uint64_t sec;
     uint32_t nsec;
-    int ok, link;
+    int ok, link, ssh_on = 0, ssh_r = 0;
 
     if (!login_kind(c, cmd, key, alen, &link)) return;
+    ssh_r = bt_get_bool(&req, "ssh", &ssh_on);
+    if (ssh_r < 0) {
+        reply_err(c, cmd, BT_ERR_REQUEST, "ssh= is 0 or 1", 0);
+        return;
+    }
     if (control && !ts_url_parse(control, ulen, &u)) {
         reply_err(c, cmd, BT_ERR_REQUEST, "control= is not an http(s)://host[:port] address", 0);
         return;
@@ -388,6 +394,11 @@ static void import_tailscale(client* c, const char* cmd, const char* name, size_
     }
     if (host) memcpy(p.hostname, host, hlen + 1);
     p.relay_port = relay_port;
+    if (ssh_r > 0 && ssh_on && !ts_profile_ssh_enable(&p, NULL)) {
+        ts_profile_wipe(&p);
+        reply_err(c, cmd, BT_ERR_SYSTEM, "no ssh host key", 0);
+        return;
+    }
     memcpy(m.name, name, nlen + 1);
     snprintf(m.type, sizeof(m.type), "%s", BT_TYPE_TAILSCALE);
     bt_wall(&sec, &nsec);
@@ -428,6 +439,11 @@ static void get_tailscale(client* c, const char* cmd, const bt_meta* m)
     if (p.tailnet[0]) bt_put(&w, "tailnet", p.tailnet);
     if (p.node_name[0]) bt_put(&w, "node_name", p.node_name);
     if (p.relay_port) bt_put_u64(&w, "relay_port", p.relay_port);
+    if (p.ssh) bt_put(&w, "ssh", "1");
+    if (p.has_ssh_host_key) {
+        char hk[128];
+        if (bt_ssh_host_authorized(p.ssh_host_key.b, hk, sizeof(hk))) bt_put(&w, "ssh_host_key", hk);
+    }
     for (i = 0; i < p.n_address; i++) bt_put(&w, "address", p.address[i]);
     ts_profile_wipe(&p);
     reply_ok(c, &w);
@@ -436,7 +452,7 @@ static void get_tailscale(client* c, const char* cmd, const bt_meta* m)
 /* profile.update authkey= (or login=link, `key` NULL): logging in again - a new node key, the old one
  * named (section 3). */
 static int relogin_tailscale(client* c, const char* cmd, const bt_meta* m, const char* key, size_t alen,
-                             int have_relay, uint16_t relay_port)
+                             int have_relay, uint16_t relay_port, int have_ssh, int ssh_on)
 {
     ts_profile p;
     char k[TS_AUTHKEY_MAX + 1] = "";
@@ -454,6 +470,14 @@ static int relogin_tailscale(client* c, const char* cmd, const bt_meta* m, const
         return 0;
     }
     if (have_relay) p.relay_port = relay_port;
+    if (have_ssh) {
+        p.ssh = ssh_on;
+        if (ssh_on && !ts_profile_ssh_enable(&p, NULL)) {
+            ts_profile_wipe(&p);
+            reply_err(c, cmd, BT_ERR_SYSTEM, "no ssh host key", 0);
+            return 0;
+        }
+    }
     ok = ts_save(c, cmd, m, &p);
     ts_profile_wipe(&p);
     wg_wipe(k, sizeof(k));
@@ -488,6 +512,13 @@ static void cmd_profile_import(client* c)
     if (type && strcmp(type, BT_TYPE_WIREGUARD) != 0 && strcmp(type, BT_TYPE_AMNEZIAWG) != 0) {
         reply_err(c, cmd, BT_ERR_REQUEST, "type= is wireguard, amneziawg (both: as the .conf says) or tailscale", 0);
         return;
+    }
+    {
+        int ssh_on = 0;
+        if (bt_get_bool(&req, "ssh", &ssh_on) != 0) {
+            reply_err(c, cmd, BT_ERR_REQUEST, "ssh= is for Tailscale profiles", 0);
+            return;
+        }
     }
     if (!conf) {
         reply_err(c, cmd, BT_ERR_REQUEST, "conf= missing", 0);
@@ -646,7 +677,7 @@ static void cmd_profile_update(client* c)
     const char* rp;
     uint16_t relay_port = 0;
     uint64_t order;
-    int r, awg = 0, relogin = 0, link = 0, have_relay = 0;
+    int r, awg = 0, relogin = 0, link = 0, have_relay = 0, have_ssh = 0, ssh_on = 0;
     bt_writer w;
 
     if (!id) return;
@@ -656,6 +687,16 @@ static void cmd_profile_update(client* c)
     rp = bt_get_len(&req, "relay_port", &rplen);
     if (!is_tailscale(&m) && rp) {
         reply_err(c, cmd, BT_ERR_REQUEST, "relay_port= is for Tailscale profiles", 0);
+        return;
+    }
+    r = bt_get_bool(&req, "ssh", &ssh_on);
+    if (r < 0) {
+        reply_err(c, cmd, BT_ERR_REQUEST, "ssh= is 0 or 1", 0);
+        return;
+    }
+    have_ssh = r > 0;
+    if (!is_tailscale(&m) && have_ssh) {
+        reply_err(c, cmd, BT_ERR_REQUEST, "ssh= is for Tailscale profiles", 0);
         return;
     }
     if (rp) {
@@ -697,14 +738,27 @@ static void cmd_profile_update(client* c)
         m.n_resolved = 0;                   /* the endpoints may be other names now */
     }
     if (relogin) {
-        if (!relogin_tailscale(c, cmd, &m, link ? NULL : authkey, alen, have_relay, relay_port)) return;
-    } else if (is_tailscale(&m) && have_relay) {
+        if (!relogin_tailscale(c, cmd, &m, link ? NULL : authkey, alen, have_relay, relay_port,
+                               have_ssh, ssh_on)) return;
+    } else if (is_tailscale(&m) && (have_relay || have_ssh)) {
         ts_profile p;
         if (!ts_load(c, cmd, m.id, &p)) return;
-        p.relay_port = relay_port;
+        if (have_relay) p.relay_port = relay_port;
+        if (have_ssh) {
+            p.ssh = ssh_on;
+            if (ssh_on && !ts_profile_ssh_enable(&p, NULL)) {
+                ts_profile_wipe(&p);
+                reply_err(c, cmd, BT_ERR_SYSTEM, "no ssh host key", 0);
+                return;
+            }
+        }
         r = ts_save(c, cmd, &m, &p);
         ts_profile_wipe(&p);
         if (!r) return;
+        if (have_ssh) {
+            bt_tunnel* tn = bt_tunnel_find(m.id);
+            if (tn && bt_tunnel_ts(tn)) bt_ts_ssh_reload(bt_tunnel_ts(tn));
+        }
     } else if (!bt_store_save(O.store, &m, conf, conf ? clen : 0)) {
         reply_err(c, cmd, BT_ERR_SYSTEM, strerror(errno), 0);
         return;
@@ -784,6 +838,43 @@ static void cmd_tunnel_down(client* c)
     begin(&w, "reply", cmd);
     bt_put(&w, "profile", id);
     bt_put(&w, "was_up", bt_tunnel_down(id) ? "1" : "0");
+    reply_ok(c, &w);
+}
+
+/* Tailscale SSH (docs/TAILSCALE.md section 11e): the profile's setting, the host key and, while
+ * the tunnel is up, whether the server listens and what the netmap's policy says. */
+static void cmd_tailscale_ssh_get(client* c)
+{
+    const char* cmd = "tailscale.ssh.get";
+    bt_meta m;
+    const char* id = arg_profile(c, cmd, &m);
+    ts_profile p;
+    bt_tunnel* t;
+    bt_ts* ts;
+    bt_writer w;
+
+    if (!id) return;
+    if (!is_tailscale(&m)) {
+        reply_err(c, cmd, BT_ERR_REQUEST, "not a Tailscale profile", 0);
+        return;
+    }
+    if (!ts_load(c, cmd, id, &p)) return;
+    begin(&w, "reply", cmd);
+    bt_put(&w, "profile", id);
+    t = bt_tunnel_find(id);
+    ts = t ? bt_tunnel_ts(t) : NULL;
+    if (ts) {
+        bt_ts_ssh_describe(ts, &w);
+    } else {
+        bt_put(&w, "ssh", p.ssh ? "1" : "0");
+        if (p.has_ssh_host_key) {
+            char hk[128];
+            if (bt_ssh_host_authorized(p.ssh_host_key.b, hk, sizeof(hk))) bt_put(&w, "ssh_host_key", hk);
+        }
+        bt_put(&w, "ssh_cap", "0");
+        bt_put_u64(&w, "ssh_rules", 0);
+    }
+    ts_profile_wipe(&p);
     reply_ok(c, &w);
 }
 
@@ -1250,6 +1341,7 @@ static void handle(client* c)
         { "tunnel.up", cmd_tunnel_up },
         { "tunnel.down", cmd_tunnel_down },
         { "tailscale.nodes", cmd_tailscale_nodes },
+        { "tailscale.ssh.get", cmd_tailscale_ssh_get },
         { "tailscale.drive.get", cmd_tailscale_drive_get },
         { "tailscale.drive.add", cmd_tailscale_drive_add },
         { "tailscale.drive.remove", cmd_tailscale_drive_remove },

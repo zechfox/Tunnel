@@ -170,6 +170,16 @@ int ts_profile_new(ts_profile* p, const char* control, const char* auth_key, con
     return 1;
 }
 
+int ts_profile_ssh_enable(ts_profile* p, const wg_rng* rng)
+{
+    if (!p->has_ssh_host_key) {
+        if (!wg_rng_bytes(rng, p->ssh_host_key.b, WG_KEY_LEN)) return 0;
+        p->has_ssh_host_key = 1;
+    }
+    p->ssh = 1;
+    return 1;
+}
+
 int ts_profile_relogin(ts_profile* p, const char* auth_key, const wg_rng* rng)
 {
     wg_key node, pub;
@@ -227,6 +237,8 @@ size_t ts_profile_format(const ts_profile* p, char* buf, size_t cap)
         snprintf(port, sizeof(port), "%u", (unsigned)p->relay_port);
         bt_put(&w, "relay_port", port);
     }
+    if (p->ssh) bt_put(&w, "ssh", "1");
+    if (p->has_ssh_host_key) put_key(&w, "ssh_host_key", &p->ssh_host_key);
     if (p->control_addr[0]) bt_put(&w, "control_addr", p->control_addr);
     if (p->tailnet[0]) bt_put(&w, "tailnet", p->tailnet);
     if (p->node_name[0]) bt_put(&w, "node_name", p->node_name);
@@ -308,6 +320,14 @@ int ts_profile_parse(ts_profile* p, char* text, size_t len)
         if (!port || port > 65535) goto bad;
         p->relay_port = (uint16_t)port;
     }
+    {
+        int on = 0;
+        int r = bt_get_bool(&b, "ssh", &on);
+        if (r < 0) goto bad;
+        p->ssh = r > 0 ? on : 0;
+    }
+    if (!get_key(&b, "ssh_host_key", &p->ssh_host_key, 0, &p->has_ssh_host_key)) goto bad;
+    if (p->ssh && !p->has_ssh_host_key) goto bad;
     v = bt_get_len(&b, "control_addr", &vlen);
     if (v) {
         int family;

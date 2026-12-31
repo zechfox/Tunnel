@@ -126,6 +126,17 @@ bt_ts_status bt_ts_state(const bt_ts* ts, const char** reason, const char** deta
 /* For the clients: the tailnet, our name and addresses, the home relay (profile.get and status). */
 void bt_ts_describe(const bt_ts* ts, bt_writer* w);
 
+/* Tailscale SSH (section 11e): the profile's setting was changed on disk - reload it into the live
+ * tunnel (listeners come and go) and tell control the host keys are there/ gone. */
+void bt_ts_ssh_reload(bt_ts* ts);
+/* For tailscale.ssh.get: ssh (1/0), ssh_cap, ssh_rules, ssh_enabled, ssh_listening, ssh_port,
+ * ssh_conns, ssh_sessions, ssh_host_key. */
+void bt_ts_ssh_describe(const bt_ts* ts, bt_writer* w);
+
+/* Inbound packet from the tun path (an engine peer's decrypted IP packet): 1 when it was the SSH
+ * server's (its tailnet address, port 22), 0 for everything else. */
+int bt_ts_ssh_pkt(bt_ts* ts, const uint8_t* pkt, size_t len, uint64_t now_ns);
+
 /* The netmap's nodes for the clients (tailscale.nodes): how many, and node i's fields into `w` -
  * its name, addresses, online, expired, whether it is a peer with a session, its traffic. */
 size_t bt_ts_node_count(const bt_ts* ts);
